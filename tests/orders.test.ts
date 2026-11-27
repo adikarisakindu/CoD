@@ -63,7 +63,37 @@ test("resolveOrderTransition allows valid transitions and blocks invalid ones", 
     assert.equal(invalidReturned.status, 409);
   }
 
-  const unknownAction = resolveOrderTransition("CONFIRMED", "cancel");
+  assert.deepEqual(resolveOrderTransition("READY_FOR_DISPATCH", "dispatch"), {
+    ok: true,
+    nextState: "DISPATCHED"
+  });
+  assert.deepEqual(resolveOrderTransition("OUT_FOR_DELIVERY", "mark_delivered"), {
+    ok: true,
+    nextState: "DELIVERED"
+  });
+  assert.deepEqual(resolveOrderTransition("RETURN_IN_TRANSIT", "confirm_return"), {
+    ok: true,
+    nextState: "RETURNED"
+  });
+
+  // A merchant or buyer may cancel while the parcel has not left the store.
+  assert.deepEqual(resolveOrderTransition("CONFIRMED", "cancel"), {
+    ok: true,
+    nextState: "CANCELLED"
+  });
+  assert.deepEqual(resolveOrderTransition("READY_FOR_DISPATCH", "cancel"), {
+    ok: true,
+    nextState: "CANCELLED"
+  });
+
+  // Dispatching directly from CONFIRMED skips packing and is refused.
+  const earlyDispatch = resolveOrderTransition("CONFIRMED", "dispatch");
+  assert.equal(earlyDispatch.ok, false);
+  if (!earlyDispatch.ok) {
+    assert.equal(earlyDispatch.status, 409);
+  }
+
+  const unknownAction = resolveOrderTransition("CONFIRMED", "teleport");
   assert.equal(unknownAction.ok, false);
   if (!unknownAction.ok) {
     assert.equal(unknownAction.status, 400);

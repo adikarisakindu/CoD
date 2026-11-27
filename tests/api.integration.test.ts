@@ -69,6 +69,86 @@ const orderPayload = (verificationCode = "123456") => ({
     address: { line1: "1 Test Lane", city: "Colombo 05", district: "Colombo" }
 });
 
+/**
+ * Creates a product, a single-use checkout link and the resulting order, then
+ * drives it through dispatch to DELIVERED. Each subtest owns the transaction it
+ * asserts on, so a seeded order another suite already consumed can never make
+ * the suite non-repeatable on a reused database.
+ */
+async function deliverFixtureOrder(merchant: Jar, prefix: string): Promise<string> {
+    const suffix = `${prefix}-${String(Date.now()).slice(-7)}`;
+
+    const productRes = await call(merchant, "/api/products", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+            name: `${prefix} fixture ${suffix}`,
+            description: `Delivered transaction fixture for the ${prefix} checks.`,
+            sku: `FIX-${suffix}`.toUpperCase(),
+            unitPriceMinor: 64000,
+            stockQuantity: 3,
+            active: true
+        })
+    });
+    assert.equal(productRes.status, 201, `${prefix} fixture product should be created`);
+    const product = (await productRes.json()) as { product: { id: string } };
+
+    const linkRes = await call(merchant, "/api/checkout-links", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+            productId: product.product.id,
+            unitPriceMinor: 64000,
+            deliveryFeeMinor: 6000,
+            quantity: 1,
+            singleUse: true,
+            customerLabel: `${prefix} fixture`
+        })
+    });
+    assert.equal(linkRes.status, 201, `${prefix} fixture link should be created`);
+    const link = (await linkRes.json()) as { link: { token: string } };
+
+    const orderRes = await call(merchant, "/api/orders", {
+        method: "POST",
+        headers: { "content-type": "application/json", "idempotency-key": `${suffix}-fixture` },
+        body: JSON.stringify({
+            token: link.link.token,
+            quantity: 1,
+            buyerName: "Nadeesha Perera",
+            buyerPhone: "+94 77 234 8891",
+            verificationCode: "123456",
+            address: { line1: "18 Fixture Lane", city: "Colombo 05", district: "Colombo" }
+        })
+    });
+    assert.equal(orderRes.status, 201, `${prefix} fixture order should be confirmed`);
+    const created = (await orderRes.json()) as { order: { id: string; version: number } };
+    const orderRef = created.order.id;
+
+    let version = created.order.version;
+    const transition = async (action: string, details?: Record<string, unknown>) => {
+        const step = await call(merchant, "/api/orders", {
+            method: "PATCH",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ action, id: orderRef, version, details })
+        });
+        assert.equal(step.status, 200, `${prefix} fixture ${action} should succeed`);
+        version = ((await step.json()) as { version: number }).version;
+    };
+
+    for (const action of ["approve", "start_packing", "mark_ready"]) await transition(action);
+    await transition("dispatch", {
+        courier: "Pronto Lanka",
+        waybill: `FIX-WB-${suffix}`,
+        courierChargeMinor: 4000,
+        dispatchedAt: new Date().toISOString()
+    });
+    for (const action of ["mark_in_transit", "mark_out_for_delivery", "mark_delivered"]) {
+        await transition(action);
+    }
+
+    return orderRef;
+}
+
 test("live API integration suite", { skip: !ENABLED && "set INTEGRATION=1 with a running server" }, async (t) => {
     await t.test("unauthenticated and cross-role requests are rejected", async () => {
         const anonymous = await call(new Map(), "/api/orders");
@@ -170,12 +250,22 @@ test("live API integration suite", { skip: !ENABLED && "set INTEGRATION=1 with a
         });
         assert.equal(wrongCode.status, 422);
 
-        // The test order must not appear in the operator order list.
-        const orders = await call(merchant, "/api/orders");
-        const ordersBody = (await orders.json()) as { orders: Array<{ id: string }> };
+        // A plain operator session still never sees test rows.
+        const operator = await signIn("demo-owner");
+        const operatorOrders = await call(operator, "/api/orders");
+        const operatorBody = (await operatorOrders.json()) as { orders: Array<{ id: string }> };
         assert.equal(
-            ordersBody.orders.some((order) => order.id === firstBody.order.id),
+            operatorBody.orders.some((order) => order.id === firstBody.order.id),
             false
+        );
+
+        // The test session that wrote the row can see it, which is what allows
+        // the permanent browser suite to verify its own persisted changes.
+        const testOrders = await call(merchant, "/api/orders");
+        const testBody = (await testOrders.json()) as { orders: Array<{ id: string }> };
+        assert.equal(
+            testBody.orders.some((order) => order.id === firstBody.order.id),
+            true
         );
     });
 
@@ -374,13 +464,14 @@ test("live API integration suite", { skip: !ENABLED && "set INTEGRATION=1 with a
         await enableTestMode(merchant);
 
         const draft = {
-            orderId: "COD-1042",
+            orderId: await deliverFixtureOrder(merchant, "complaint"),
             category: "PAYMENT_ISSUE",
             description:
                 "The buyer handed over less cash than the invoice at the door and the balance was never settled.",
             desiredOutcome: "APOLOGY",
             severity: "MEDIUM"
         };
+        const complaintOrder = draft.orderId;
 
         const filed = await call(merchant, "/api/complaints", {
             method: "POST",
@@ -399,7 +490,7 @@ test("live API integration suite", { skip: !ENABLED && "set INTEGRATION=1 with a
         };
         const reference = filedBody.complaint.id;
         assert.match(reference, /^CASE-\d+$/);
-        assert.equal(filedBody.complaint.orderId, "COD-1042");
+        assert.equal(filedBody.complaint.orderId, complaintOrder);
         assert.equal(filedBody.complaint.state, "OPEN");
         assert.equal(filedBody.complaint.reporterRole, "seller");
 
@@ -657,21 +748,26 @@ test("live API integration suite", { skip: !ENABLED && "set INTEGRATION=1 with a
         const merchant = await signIn("demo-owner");
         await enableTestMode(merchant);
 
+        // A dedicated delivered transaction keeps this check repeatable: the
+        // seeded orders are shared with the browser suite and cannot be assumed
+        // un-reviewed.
+        const reviewOrder = await deliverFixtureOrder(merchant, "review");
+
         const beforeRes = await call(merchant, "/api/reviews");
         assert.equal(beforeRes.status, 200);
         const before = (await beforeRes.json()) as { data: ReviewPayload };
-        // COD-1047 is delivered and the buyer already reviewed it, so the seller side is still owed.
-        assert.ok(before.data.eligible.some((item) => item.orderId === "COD-1047"));
-        assert.equal(
-            before.data.mine.some((review) => review.orderId === "COD-1047"),
-            false
-        );
+        // The freshly delivered transaction is owed a seller review.
+        assert.ok(before.data.eligible.some((item) => item.orderId === reviewOrder));
+        assert.equal(before.data.mine.some((review) => review.orderId === reviewOrder), false);
         assert.ok(Array.isArray(before.data.buyerReliability));
         assert.equal(before.data.moderation, null);
         // Only published buyer reviews of verified transactions count toward the storefront.
         assert.equal(before.data.publicStore.summary.status, "available");
-        assert.equal(before.data.publicStore.summary.count, 3);
-        assert.equal(before.data.publicStore.summary.average, 4.7);
+        const storefrontBefore = before.data.publicStore.summary;
+        assert.ok(storefrontBefore.count >= 3);
+        assert.ok(
+            storefrontBefore.average !== null && storefrontBefore.average > 0 && storefrontBefore.average <= 5
+        );
 
         const sellerCategories = {
             communication: 4,
@@ -685,7 +781,7 @@ test("live API integration suite", { skip: !ENABLED && "set INTEGRATION=1 with a
             method: "POST",
             headers: { "content-type": "application/json" },
             body: JSON.stringify({
-                orderId: "COD-1047",
+                orderId: reviewOrder,
                 rating: 4,
                 categories: sellerCategories,
                 body: "Buyer was reachable on +94 71 883 1204 and had the cash ready at the door."
@@ -696,7 +792,7 @@ test("live API integration suite", { skip: !ENABLED && "set INTEGRATION=1 with a
         assert.match(leakyBody.error, /private|phone/i);
 
         const draft = {
-            orderId: "COD-1047",
+            orderId: reviewOrder,
             rating: 4,
             categories: sellerCategories,
             body: "Buyer answered every call, confirmed the flat number and had the exact cash ready at handover."
@@ -710,11 +806,12 @@ test("live API integration suite", { skip: !ENABLED && "set INTEGRATION=1 with a
         const submittedBody = (await submitted.json()) as {
             review: { id: string; orderId: string; direction: string; state: string; isAuthor: boolean };
         };
-        assert.equal(submittedBody.review.orderId, "COD-1047");
+        assert.equal(submittedBody.review.orderId, reviewOrder);
         assert.equal(submittedBody.review.direction, "SELLER_TO_BUYER");
         assert.equal(submittedBody.review.isAuthor, true);
-        // The counterpart review already exists, so the double-blind window closes at once.
-        assert.equal(submittedBody.review.state, "PUBLISHED");
+        // The buyer has not submitted yet, so the seller review stays in the
+        // double-blind window instead of publishing straight away.
+        assert.equal(submittedBody.review.state, "PENDING");
 
         const duplicate = await call(merchant, "/api/reviews", {
             method: "POST",
@@ -749,16 +846,41 @@ test("live API integration suite", { skip: !ENABLED && "set INTEGRATION=1 with a
         assert.ok(buyerView.data.received.some((review) => review.orderId === "COD-1042"));
         assert.ok(buyerView.data.mine.some((review) => review.orderId === "COD-1042"));
 
+        // The buyer is eligible on the same transaction. Submitting their side
+        // closes the double-blind window for both reviews at once.
+        assert.ok(buyerView.data.eligible.some((item) => item.orderId === reviewOrder));
+        const buyerFixtureReview = await call(buyer, "/api/reviews", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+                orderId: reviewOrder,
+                rating: 5,
+                categories: { itemAccuracy: 5, communication: 5, deliveryCare: 5, valueForMoney: 4 },
+                body: "The parcel arrived sealed, matched the listing and the cash handover was quick."
+            })
+        });
+        assert.equal(buyerFixtureReview.status, 201);
+        const buyerFixtureBody = (await buyerFixtureReview.json()) as { review: { state: string } };
+        assert.equal(buyerFixtureBody.review.state, "PUBLISHED");
+
         const afterRes = await call(merchant, "/api/reviews");
         assert.equal(afterRes.status, 200);
         const after = (await afterRes.json()) as { data: ReviewPayload };
         const mineRow = after.data.mine.find((review) => review.id === submittedBody.review.id);
         assert.ok(mineRow);
         assert.equal(mineRow.state, "PUBLISHED");
+        // Publishing exactly one new buyer review must move the storefront by one.
+        assert.equal(after.data.publicStore.summary.count, storefrontBefore.count + 1);
         const storefront = after.data.received.find(
             (review) => review.orderId === "COD-1042" && review.direction === "BUYER_TO_SELLER"
         );
         assert.ok(storefront, "The seeded buyer review should be visible to the store");
+        // The fixture's freshly published buyer review is the moderation subject,
+        // so every run reports a review it owns instead of mutating a seeded one.
+        const fixtureStorefront = after.data.received.find(
+            (review) => review.orderId === reviewOrder && review.direction === "BUYER_TO_SELLER"
+        );
+        assert.ok(fixtureStorefront, "The fixture buyer review should be published to the store");
         // A sample that is too small is reported as insufficient, never as a score.
         assert.ok(after.data.buyerReliability && after.data.buyerReliability.length > 0);
         for (const entry of after.data.buyerReliability ?? []) {
@@ -768,7 +890,7 @@ test("live API integration suite", { skip: !ENABLED && "set INTEGRATION=1 with a
             }
         }
 
-        const report = await call(merchant, `/api/reviews/${storefront.id}/report`, {
+        const report = await call(merchant, `/api/reviews/${fixtureStorefront.id}/report`, {
             method: "POST",
             headers: { "content-type": "application/json" },
             body: JSON.stringify({
@@ -781,7 +903,7 @@ test("live API integration suite", { skip: !ENABLED && "set INTEGRATION=1 with a
         assert.ok(reportBody.reportId);
 
         // Authors cannot report their own review; reporting is for the other party.
-        const selfReport = await call(buyer, `/api/reviews/${storefront.id}/report`, {
+        const selfReport = await call(buyer, `/api/reviews/${fixtureStorefront.id}/report`, {
             method: "POST",
             headers: { "content-type": "application/json" },
             body: JSON.stringify({ reason: "SPAM" })
@@ -789,7 +911,7 @@ test("live API integration suite", { skip: !ENABLED && "set INTEGRATION=1 with a
         assert.equal(selfReport.status, 409);
 
         // Moderation belongs to a human administrator.
-        const partyModerate = await call(merchant, `/api/reviews/${storefront.id}/moderate`, {
+        const partyModerate = await call(merchant, `/api/reviews/${fixtureStorefront.id}/moderate`, {
             method: "PATCH",
             headers: { "content-type": "application/json" },
             body: JSON.stringify({ action: "HIDE", note: "We would like this hidden immediately." })
@@ -805,7 +927,7 @@ test("live API integration suite", { skip: !ENABLED && "set INTEGRATION=1 with a
         assert.ok(queued, "The report should reach the moderation queue");
         assert.equal(queued.state, "OPEN");
 
-        const dismissal = await call(admin, `/api/reviews/${storefront.id}/moderate`, {
+        const dismissal = await call(admin, `/api/reviews/${fixtureStorefront.id}/moderate`, {
             method: "PATCH",
             headers: { "content-type": "application/json" },
             body: JSON.stringify({
@@ -823,5 +945,435 @@ test("live API integration suite", { skip: !ENABLED && "set INTEGRATION=1 with a
             decided.data.moderation?.reports.find((item) => item.id === reportBody.reportId)?.state,
             "DISMISSED"
         );
+    });
+
+    await t.test("catalogue to settlement: one order completes the whole commerce lifecycle", async () => {
+        const merchant = await signIn("demo-owner");
+        await enableTestMode(merchant);
+        const suffix = String(Date.now()).slice(-7);
+
+        // 1. The merchant creates a product with a real SKU, price and stock.
+        const productRes = await call(merchant, "/api/products", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+                name: `E2E Linen Shirt ${suffix}`,
+                description: "Created by the permanent commerce integration test.",
+                sku: `E2E-${suffix}`,
+                unitPriceMinor: 55500,
+                stockQuantity: 5,
+                active: true
+            })
+        });
+        assert.equal(productRes.status, 201);
+        const product = (await productRes.json()) as {
+            product: {
+                id: string;
+                stockQuantity: number;
+                reservedQuantity: number;
+                archived: boolean;
+                active: boolean;
+            };
+        };
+        assert.equal(product.product.stockQuantity, 5);
+        assert.equal(product.product.archived, false);
+
+        // Another store's product id cannot be edited through this session.
+        const foreignEdit = await call(
+            merchant,
+            "/api/products/00000000-0000-4000-8000-000000000000",
+            {
+                method: "PATCH",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({ action: "archive" })
+            }
+        );
+        assert.equal(foreignEdit.status, 404);
+
+        const invalidProduct = await call(merchant, "/api/products", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ name: "", unitPriceMinor: 0, stockQuantity: -1 })
+        });
+        assert.equal(invalidProduct.status, 400);
+
+        // 2. A single-use, personalised checkout link priced for one customer.
+        const linkRes = await call(merchant, "/api/checkout-links", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+                productId: product.product.id,
+                unitPriceMinor: 55500,
+                deliveryFeeMinor: 12000,
+                quantity: 1,
+                singleUse: true,
+                customerLabel: "E2E customer",
+                note: "Permanent commerce test"
+            })
+        });
+        assert.equal(linkRes.status, 201);
+        const link = (await linkRes.json()) as {
+            link: { id: string; token: string; singleUse: boolean; maxUses: number | null; active: boolean };
+        };
+        assert.equal(link.link.singleUse, true);
+        assert.equal(link.link.maxUses, 1);
+        assert.equal(link.link.active, true);
+        assert.match(link.link.token, /^[A-Za-z0-9_-]{20,32}$/);
+
+        // 3-4. The buyer opens the link and confirms the order at the server price.
+        const confirmation = (idempotencyKey: string) =>
+            call(merchant, "/api/orders", {
+                method: "POST",
+                headers: { "content-type": "application/json", "idempotency-key": idempotencyKey },
+                body: JSON.stringify({
+                    token: link.link.token,
+                    quantity: 1,
+                    buyerName: "Nadeesha Perera",
+                    buyerPhone: "+94 77 234 8891",
+                    verificationCode: "123456",
+                    address: {
+                        line1: "18 Commerce Lane",
+                        city: "Colombo 05",
+                        district: "Colombo"
+                    }
+                })
+            });
+
+        const orderRes = await confirmation(`e2e-${suffix}-flow`);
+        assert.equal(orderRes.status, 201);
+        const created = (await orderRes.json()) as {
+            order: {
+                id: string;
+                state: string;
+                version: number;
+                total: number;
+                quantity: number;
+                unitPrice: number;
+                deliveryFee: number;
+            };
+        };
+        assert.equal(created.order.state, "CONFIRMED");
+        assert.equal(created.order.unitPrice, 555);
+        assert.equal(created.order.deliveryFee, 120);
+        assert.equal(created.order.total, 675);
+        const orderRef = created.order.id;
+
+        // The single-use link is exhausted and cannot create another order.
+        assert.equal((await confirmation(`e2e-${suffix}-exhausted`)).status, 410);
+
+        // 5. Stock moved from available into reserved exactly once.
+        const afterSale = (await (await call(merchant, "/api/products")).json()) as {
+            products: Array<{ id: string; stockQuantity: number; reservedQuantity: number }>;
+        };
+        const soldProduct = afterSale.products.find((item) => item.id === product.product.id);
+        assert.ok(soldProduct);
+        assert.equal(soldProduct.stockQuantity, 4);
+        assert.equal(soldProduct.reservedQuantity, 1);
+
+        const transition = async (action: string, version: number, details?: Record<string, unknown>) =>
+            call(merchant, "/api/orders", {
+                method: "PATCH",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({ action, id: orderRef, version, details })
+            });
+
+        // 6-7. Approve, pack and mark ready for dispatch.
+        let version = created.order.version;
+        for (const action of ["approve", "start_packing", "mark_ready"]) {
+            const step = await transition(action, version);
+            assert.equal(step.status, 200, `${action} should succeed`);
+            version = ((await step.json()) as { version: number }).version;
+        }
+
+        // 8. Dispatch requires courier evidence and records it as a manual update.
+        assert.equal((await transition("dispatch", version)).status, 400);
+        const waybill = `E2E-WB-${suffix}`;
+        const dispatched = await transition("dispatch", version, {
+            courier: "Pronto Lanka",
+            waybill,
+            courierChargeMinor: 4500,
+            dispatchedAt: new Date().toISOString()
+        });
+        assert.equal(dispatched.status, 200);
+        const dispatchedBody = (await dispatched.json()) as {
+            state: string;
+            version: number;
+            inventoryState: string;
+        };
+        assert.equal(dispatchedBody.state, "DISPATCHED");
+        assert.equal(dispatchedBody.inventoryState, "DISPATCHED");
+        version = dispatchedBody.version;
+
+        const afterDispatch = (await (await call(merchant, "/api/products")).json()) as {
+            products: Array<{ id: string; stockQuantity: number; reservedQuantity: number }>;
+        };
+        const dispatchedProduct = afterDispatch.products.find(
+            (item) => item.id === product.product.id
+        );
+        assert.ok(dispatchedProduct);
+        assert.equal(dispatchedProduct.stockQuantity, 4);
+        assert.equal(dispatchedProduct.reservedQuantity, 0);
+
+        // 9-10. In transit, out for delivery and delivered.
+        for (const action of ["mark_in_transit", "mark_out_for_delivery", "mark_delivered"]) {
+            const step = await transition(action, version);
+            assert.equal(step.status, 200, `${action} should succeed`);
+            version = ((await step.json()) as { version: number }).version;
+        }
+
+        // 11-12. Courier settlement is imported and finance reconciles it.
+        const finance = await signIn("demo-finance");
+        await enableTestMode(finance);
+        const csv = [
+            "waybill,orderRef,gross,deduction,net,payoutRef",
+            `${waybill},${orderRef},675.00,45.00,630.00,FIN-${suffix}`
+        ].join("\n");
+        const imported = await call(finance, "/api/payouts", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ batchRef: `E2E-${suffix}`, csv })
+        });
+        assert.equal(imported.status, 201);
+
+        const statement = (await (await call(finance, "/api/payouts")).json()) as {
+            payouts: Array<{
+                id: string;
+                waybill: string;
+                status: string;
+                expected: number | null;
+                variance: number | null;
+            }>;
+        };
+        const settlement = statement.payouts.find((row) => row.waybill === waybill);
+        assert.ok(settlement, "The imported settlement should be listed");
+        assert.equal(settlement.status, "MATCHED");
+        assert.equal(settlement.expected, 630);
+        assert.equal(settlement.variance, 0);
+
+        // 13. Buyer and seller feedback on the same verified transaction.
+        const buyer = await signIn("demo-buyer");
+        await enableTestMode(buyer);
+
+        const buyerReview = await call(buyer, "/api/reviews", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+                orderId: orderRef,
+                rating: 5,
+                categories: {
+                    itemAccuracy: 5,
+                    communication: 5,
+                    deliveryCare: 5,
+                    valueForMoney: 4
+                },
+                body: "Parcel arrived sealed, the courier called ahead and the exact cash was collected."
+            })
+        });
+        assert.equal(buyerReview.status, 201);
+
+        const sellerReview = await call(merchant, "/api/reviews", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+                orderId: orderRef,
+                rating: 5,
+                categories: {
+                    communication: 5,
+                    addressClarity: 5,
+                    availability: 5,
+                    paymentReadiness: 5
+                },
+                body: "Buyer confirmed the address promptly and had the exact cash ready at handover."
+            })
+        });
+        assert.equal(sellerReview.status, 201);
+        const sellerReviewBody = (await sellerReview.json()) as { review: { state: string } };
+        assert.equal(sellerReviewBody.review.state, "PUBLISHED");
+
+        // The same transaction cannot be reviewed twice.
+        const duplicateReview = await call(buyer, "/api/reviews", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+                orderId: orderRef,
+                rating: 5,
+                categories: {
+                    itemAccuracy: 5,
+                    communication: 5,
+                    deliveryCare: 5,
+                    valueForMoney: 4
+                },
+                body: "A second submission for the same order must never become a review."
+            })
+        });
+        assert.equal(duplicateReview.status, 409);
+
+        // 14-15. A complaint is filed, answered and resolved by an administrator.
+        const complaintRes = await call(buyer, "/api/complaints", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+                orderId: orderRef,
+                category: "DAMAGED",
+                description:
+                    "The outer carton was crushed on one corner, although the shirt inside was unharmed.",
+                desiredOutcome: "APOLOGY",
+                severity: "LOW"
+            })
+        });
+        assert.equal(complaintRes.status, 201);
+        const complaint = (await complaintRes.json()) as { complaint: { id: string } };
+
+        const reply = await call(merchant, `/api/complaints/${complaint.complaint.id}/messages`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+                body: "The carton was sealed before handover; I will raise the handling issue with the courier."
+            })
+        });
+        assert.equal(reply.status, 201);
+
+        const admin = await signIn("demo-admin");
+        await enableTestMode(admin);
+        const detailRes = await call(admin, `/api/complaints/${complaint.complaint.id}`);
+        assert.equal(detailRes.status, 200);
+        const detail = (await detailRes.json()) as {
+            detail: { complaint: { version: number } };
+        };
+
+        const resolved = await call(admin, `/api/complaints/${complaint.complaint.id}/resolve`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+                responsibility: "COURIER_RELATED",
+                summary: "The carton was damaged in transit after the store handed it over sealed.",
+                version: detail.detail.complaint.version
+            })
+        });
+        assert.equal(resolved.status, 200);
+        const resolvedBody = (await resolved.json()) as {
+            state: string;
+            responsibility: string;
+        };
+        assert.equal(resolvedBody.state, "RESOLVED");
+        assert.equal(resolvedBody.responsibility, "COURIER_RELATED");
+
+        // Refresh persistence: the order, shipment and audit trail survive a reload.
+        const refreshed = (await (await call(merchant, "/api/orders")).json()) as {
+            orders: Array<{
+                id: string;
+                state: string;
+                waybill: string | null;
+                paymentState: string;
+                reconciliationState: string;
+                events: Array<{ eventType: string; metadata: Record<string, unknown> }>;
+            }>;
+        };
+        const persisted = refreshed.orders.find((order) => order.id === orderRef);
+        assert.ok(persisted);
+        assert.equal(persisted.state, "DELIVERED");
+        assert.equal(persisted.waybill, waybill);
+        assert.equal(persisted.paymentState, "SETTLED");
+        assert.equal(persisted.reconciliationState, "MATCHED");
+        assert.ok(persisted.events.some((event) => event.eventType === "order.approve"));
+        assert.ok(persisted.events.some((event) => event.eventType === "order.dispatch"));
+        assert.ok(persisted.events.some((event) => event.eventType === "order.mark_delivered"));
+        const dispatchEvent = persisted.events.find((event) => event.eventType === "order.dispatch");
+        assert.equal(dispatchEvent?.metadata.manual, true);
+    });
+
+    await t.test("cancellation releases reserved stock and buyers cannot approve", async () => {
+        const merchant = await signIn("demo-owner");
+        await enableTestMode(merchant);
+        const suffix = String(Date.now()).slice(-7);
+
+        const productRes = await call(merchant, "/api/products", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+                name: `E2E Cancel Product ${suffix}`,
+                sku: `CAN-${suffix}`,
+                unitPriceMinor: 20000,
+                stockQuantity: 3,
+                active: true
+            })
+        });
+        assert.equal(productRes.status, 201);
+        const product = (await productRes.json()) as { product: { id: string } };
+
+        const linkRes = await call(merchant, "/api/checkout-links", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+                productId: product.product.id,
+                unitPriceMinor: 20000,
+                deliveryFeeMinor: 0,
+                quantity: 1,
+                maxUses: 5
+            })
+        });
+        assert.equal(linkRes.status, 201);
+        const link = (await linkRes.json()) as { link: { token: string } };
+
+        const orderRes = await call(merchant, "/api/orders", {
+            method: "POST",
+            headers: {
+                "content-type": "application/json",
+                "idempotency-key": `e2e-${suffix}-cancel`
+            },
+            body: JSON.stringify({
+                token: link.link.token,
+                quantity: 1,
+                buyerName: "Nadeesha Perera",
+                buyerPhone: "+94 77 234 8891",
+                verificationCode: "123456",
+                address: { line1: "18 Commerce Lane", city: "Colombo 05", district: "Colombo" }
+            })
+        });
+        assert.equal(orderRes.status, 201);
+        const order = (await orderRes.json()) as {
+            order: { id: string; version: number; state: string };
+        };
+
+        const reserved = (await (await call(merchant, "/api/products")).json()) as {
+            products: Array<{ id: string; stockQuantity: number; reservedQuantity: number }>;
+        };
+        const afterOrder = reserved.products.find((item) => item.id === product.product.id);
+        assert.ok(afterOrder);
+        assert.equal(afterOrder.stockQuantity, 2);
+        assert.equal(afterOrder.reservedQuantity, 1);
+
+        const buyer = await signIn("demo-buyer");
+        await enableTestMode(buyer);
+
+        // Approval is a store action even on the buyer's own order.
+        const buyerApprove = await call(buyer, "/api/orders", {
+            method: "PATCH",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ action: "approve", id: order.order.id, version: order.order.version })
+        });
+        assert.equal(buyerApprove.status, 403);
+
+        const cancel = await call(buyer, "/api/orders", {
+            method: "PATCH",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+                action: "cancel",
+                id: order.order.id,
+                version: order.order.version,
+                details: { reason: "Ordered the wrong size by mistake." }
+            })
+        });
+        assert.equal(cancel.status, 200);
+        const cancelBody = (await cancel.json()) as { state: string };
+        assert.equal(cancelBody.state, "CANCELLED");
+
+        const released = (await (await call(merchant, "/api/products")).json()) as {
+            products: Array<{ id: string; stockQuantity: number; reservedQuantity: number }>;
+        };
+        const afterCancel = released.products.find((item) => item.id === product.product.id);
+        assert.ok(afterCancel);
+        assert.equal(afterCancel.stockQuantity, 3);
+        assert.equal(afterCancel.reservedQuantity, 0);
     });
 });

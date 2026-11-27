@@ -15,13 +15,13 @@ npm run build
 npm run start -- -p 3000
 ```
 
-The shell and interactive controls have a browser regression suite that drives a headless Chrome through real pointer and keyboard events. With the production server running on port 3000 and demo mode enabled:
+The shell, role workspaces and commerce flows have permanent browser regression suites that drive a headless Chrome through real pointer and keyboard events. `npm run test:browser` resets the demo dataset with `db:seed` first, so every run starts from the same seeded baseline, then executes the sidebar suite and the commerce suite against the production server on port 3000:
 
 ```powershell
 npm run test:browser
 ```
 
-It covers the desktop rail (232px/64px), the mobile drawer, tooltips, keyboard focus, role switching and every visible control at 1440, 1024 and 390 pixels in both themes. Screenshots and a JSON report are written to `tests/browser/artifacts/` (ignored by git).
+`db:cleanup-test` removes only rows written by automated runs (`is_test = true`), such as the API integration fixtures, and never touches operator-entered demo data. Screenshots and a JSON report are written to `tests/browser/artifacts/` (ignored by git).
 
 Before starting the app, set the local-only `DATABASE_URL` in `.env.local` using the dedicated `cod_master_app` PostgreSQL user. Never commit that file or place its password in `.env.example`.
 
@@ -46,13 +46,20 @@ The first screen is a local demo sign-in selector. Choose an account; no passwor
 
 Use the account menu in the top-right to switch identities or sign out. The selected demo identity is stored only in browser local storage.
 
-## Implemented prototype flows
+## Implemented flows
 
-- Role-scoped dashboard views with merchant, finance, buyer, and admin workspaces.
-- Order queue, delivery states, failed-attempt recovery, reattempt action, and case review.
-- Evidence-labelled case workflow with separate AI triage suggestion and human decision.
-- COD payout reconciliation table with matched, short, duplicate, and unmatched rows.
-- Safe public store link and buyer checkout with exact item/address/amount confirmation.
-- Responsive layout, installable PWA manifest, and mobile-friendly public checkout.
+- Role-scoped workspaces for merchant, finance, buyer and platform admin.
+- Product catalogue with create, edit, archive and restore, plus reusable and single-use checkout links with server-validated pricing, expiry and usage limits.
+- Full COD fulfilment state machine: confirmed, approved, packing, ready for dispatch, dispatched, in transit, out for delivery, delivered, plus rejection, cancellation, failed attempt, redelivery, returns and disputes. Dispatch records courier, waybill, date and charges as clearly labelled manual updates.
+- Inventory reservation, consumption, release and return rules with optimistic locking and `version` columns to prevent overselling.
+- Buyer order tracking, cancellation and redelivery requests, complaints with evidence, and double-blind verified reviews.
+- Two-party complaints with evidence, replies, administrator decisions and appeals; a review moderation queue with reports and appeals.
+- Courier statement import, derived matching (matched, short paid, overpaid, duplicate, unmatched), written exception dispositions, verified-cash totals and CSV export in integer minor units.
+- PostgreSQL persistence with additive migrations (`db/migrations`, applied by `db:migrate` and `schema_migrations`).
 
-This prototype currently keeps demo state in a process-local store. Production persistence, real sessions/OTP, PostgreSQL migrations, object storage, worker leases, and external provider adapters remain the next implementation stages from the PRD.
+## Known limits
+
+- Courier updates are manual, labelled records; no live courier API is integrated, and the app never fabricates tracking scans.
+- The checkout OTP (`123456`), demo sign-in and notifications are simulated locally.
+- Evidence files are stored in the database for the prototype; object storage and retention policies are not implemented.
+- Money is handled in integer minor units everywhere; no payment gateway or real bank settlement file is connected.

@@ -93,9 +93,19 @@ test("verification codes are exactly six digits", () => {
 test("order actions are role-scoped on the server", () => {
     assert.equal(canPerformOrderAction("merchant", "approve"), true);
     assert.equal(canPerformOrderAction("merchant", "reattempt"), true);
-    assert.equal(canPerformOrderAction("buyer", "reattempt"), true);
+    assert.equal(canPerformOrderAction("merchant", "dispatch"), true);
+    assert.equal(canPerformOrderAction("merchant", "cancel"), true);
+    assert.equal(canPerformOrderAction("merchant", "request_return"), true);
+
+    // Buyers recover their own parcels but cannot approve, dispatch or cancel.
+    assert.equal(canPerformOrderAction("buyer", "reattempt"), false);
+    assert.equal(canPerformOrderAction("buyer", "request_redelivery"), true);
+    assert.equal(canPerformOrderAction("buyer", "request_return"), true);
+    assert.equal(canPerformOrderAction("buyer", "cancel"), true);
     assert.equal(canPerformOrderAction("buyer", "approve"), false);
+    assert.equal(canPerformOrderAction("buyer", "dispatch"), false);
+
     assert.equal(canPerformOrderAction("finance", "approve"), false);
     assert.equal(canPerformOrderAction("admin", "reattempt"), false);
-    assert.equal(canPerformOrderAction("merchant", "cancel"), false);
+    assert.equal(canPerformOrderAction("merchant", "teleport"), false);
 });

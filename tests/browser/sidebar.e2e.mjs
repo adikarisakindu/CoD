@@ -327,8 +327,9 @@ async function desktopRail(page) {
     });
 
     await attempt("desktop: workspace fills the remaining width", async () => {
-        const [side, work] = await page.eval(`[${sel.sidebar}.getBoundingClientRect().width, document.querySelector(".workspace").getBoundingClientRect().width]`);
-        expect(Math.abs(work - (1440 - side)) <= 2, `workspace is ${work}px next to a ${side}px rail`);
+        // Measure against the layout viewport: a vertical scrollbar narrows it.
+        const [side, work, viewport] = await page.eval(`[${sel.sidebar}.getBoundingClientRect().width, document.querySelector(".workspace").getBoundingClientRect().width, document.documentElement.clientWidth]`);
+        expect(Math.abs(work - (viewport - side)) <= 2, `workspace is ${work}px next to a ${side}px rail inside a ${viewport}px viewport`);
         return `rail=${side}, workspace=${work}`;
     });
 
@@ -533,6 +534,8 @@ async function mobile(page) {
     await attempt("mobile: X closes the drawer with a real pointer click", async () => {
         await page.click(sel.menu);
         await page.waitFor(`!!${sel.sidebar}.classList.contains("is-open")`, 5000);
+        // Let the 170ms slide-in finish so hit testing targets the settled X.
+        await sleep(320);
         const click = await page.click(sel.closeBtn);
         expect(click.ok, `close click failed: ${click.reason}`);
         await page.waitFor(`!${sel.sidebar}.classList.contains("is-open")`, 5000);
@@ -681,6 +684,9 @@ async function complaintsAndReviews(page) {
 
     let sellerComplaint = "";
     let buyerComplaint = "";
+    // A per-run subject keeps the buyer thread unambiguous: earlier runs' threads
+    // stay listed in a reused demo database.
+    const buyerSubject = `Seal arrived cut ${String(Date.now()).slice(-6)}`;
 
     await attempt("complaints: an order page opens the report form for that order", async () => {
         await clickNav(page, "Orders");
@@ -775,7 +781,7 @@ async function complaintsAndReviews(page) {
         await selectOption(page, `document.querySelector("#complaint-order")`, "COD-1042");
         await selectOption(page, `document.querySelector("#complaint-category")`, "DAMAGED");
         await selectOption(page, `document.querySelector("#complaint-outcome")`, "REFUND");
-        await fillExpr(page, `document.querySelector("#complaint-subject")`, "Seal arrived cut");
+        await fillExpr(page, `document.querySelector("#complaint-subject")`, buyerSubject);
         await fillExpr(
             page,
             `document.querySelector("#complaint-description")`,
@@ -786,13 +792,16 @@ async function complaintsAndReviews(page) {
             `[...document.querySelectorAll(".sheet button")].find((b) => b.textContent.includes("File complaint"))`
         );
         await page.waitFor(`!document.querySelector("#complaint-form-title")`, 8000);
-        await page.waitFor(
-            `document.querySelector(".case-review h2")?.textContent?.trim() !== ${JSON.stringify(sellerComplaint)}`,
-            10000
+        // The queue refreshes after filing, so open the new thread by its unique
+        // subject instead of racing the panel's re-render.
+        await openComplaint(page, buyerSubject);
+        buyerComplaint = await page.eval(
+            `document.querySelector(".case-review h2")?.textContent.trim() ?? null`
         );
-        buyerComplaint = await page.eval(`document.querySelector(".case-review h2").textContent.trim()`);
         expect(/^CASE-\d+$/.test(buyerComplaint), `the buyer reference is "${buyerComplaint}"`);
-        const listed = await page.eval(`document.body.innerText.includes("Seal arrived cut")`);
+        const listed = await page.eval(
+            `document.body.innerText.includes(${JSON.stringify(buyerSubject)})`
+        );
         expect(listed, "the buyer complaint is missing from the queue");
         return buyerComplaint;
     });
@@ -800,7 +809,7 @@ async function complaintsAndReviews(page) {
     await attempt("complaints: an administrator resolves with responsibility and summary", async () => {
         await switchRole(page, "admin");
         await clickNav(page, "Review queue");
-        await openComplaint(page, "Seal arrived cut");
+        await openComplaint(page, buyerSubject);
         await page.waitFor(
             `document.querySelector(".case-review h2")?.textContent?.trim() === ${JSON.stringify(buyerComplaint)}`,
             8000
@@ -834,7 +843,7 @@ async function complaintsAndReviews(page) {
     await attempt("complaints: the buyer appeals and a human decides the appeal", async () => {
         await switchRole(page, "buyer");
         await clickNav(page, "Complaints");
-        await openComplaint(page, "Seal arrived cut");
+        await openComplaint(page, buyerSubject);
         await page.waitFor(`!!document.querySelector("#appeal-${buyerComplaint}")`, 10000);
         await fillExpr(
             page,
@@ -852,7 +861,7 @@ async function complaintsAndReviews(page) {
 
         await switchRole(page, "admin");
         await clickNav(page, "Review queue");
-        await openComplaint(page, "Seal arrived cut");
+        await openComplaint(page, buyerSubject);
         await page.waitFor(`!!document.querySelector("#decision-${buyerComplaint}")`, 10000);
         await selectOption(page, `document.querySelector("#decision-${buyerComplaint}")`, "OVERTURNED");
         await page.waitFor(`!!document.querySelector("#appeal-responsibility-${buyerComplaint}")`, 5000);

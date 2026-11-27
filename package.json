@@ -10,7 +10,8 @@
     "typecheck": "tsc --noEmit",
     "test": "node --test tests/*.test.ts",
     "test:integration": "node --env-file=.env.local --test tests/api.integration.test.ts",
-    "test:browser": "npm run db:cleanup-test && node tests/browser/sidebar.e2e.mjs",
+    "test:browser": "npm run db:seed && node tests/browser/sidebar.e2e.mjs && node tests/browser/commerce.e2e.mjs",
+    "db:migrate": "node --env-file=.env.local db/migrate.ts",
     "db:seed": "node --env-file=.env.local db/seed.ts",
     "db:cleanup-test": "node --env-file=.env.local db/cleanup-test-data.ts"
   },

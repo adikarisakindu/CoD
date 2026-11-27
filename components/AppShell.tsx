@@ -43,6 +43,7 @@ import { Overview } from "./Overview";
 import { ReviewsView } from "./ReviewsView";
 import type { View } from "./PageHeading";
 import { ThemeToggle } from "./ThemeToggle";
+import { actionRule } from "@/lib/fulfillment";
 import { formatDateTime } from "@/lib/format";
 
 const OPEN_COMPLAINT_STATES: Complaint["state"][] = ["OPEN", "IN_REVIEW", "APPEALED"];
@@ -116,6 +117,7 @@ export function AppShell() {
   const [complaintFocusRef, setComplaintFocusRef] = useState<string | null>(null);
   const [complaintFocusOrder, setComplaintFocusOrder] = useState<string | null>(null);
   const [reviewFocusOrder, setReviewFocusOrder] = useState<string | null>(null);
+  const [orderFocusRef, setOrderFocusRef] = useState<string | null>(null);
 
   const [busyOrderId, setBusyOrderId] = useState<string | null>(null);
   const [toast, setToast] = useState<{ message: string; kind: "success" | "error" } | null>(null);
@@ -404,7 +406,8 @@ export function AppShell() {
   const handleOrderAction = async (
     action: string,
     id: string,
-    version?: number
+    version?: number,
+    details?: Record<string, unknown>
   ): Promise<boolean> => {
     if (!currentUser) return false;
     setBusyOrderId(id);
@@ -412,7 +415,7 @@ export function AppShell() {
       const res = await fetch("/api/orders", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action, id, version })
+        body: JSON.stringify({ action, id, version, details })
       });
       const data = (await res.json()) as { ok?: boolean; error?: string };
       if (!res.ok || !data.ok) {
@@ -421,9 +424,7 @@ export function AppShell() {
       }
 
       await refreshForUser(currentUser);
-      showToast(
-        action === "reattempt" ? "Reattempt approved." : "Order approved."
-      );
+      showToast(`${actionRule(action)?.label ?? "Order update"} recorded.`);
       return true;
     } catch (error) {
       showToast(
@@ -484,6 +485,9 @@ export function AppShell() {
     if (item.targetView === "complaints") {
       setComplaintFocusRef(item.targetId);
       setView("complaints");
+    } else if (item.targetView === "orders") {
+      setOrderFocusRef(item.targetId);
+      setView("orders");
     } else {
       setReviewFocusOrder(item.targetId);
       setView("reviews");
@@ -531,7 +535,9 @@ export function AppShell() {
   const openComplaintTotal = complaints.filter((c) =>
     OPEN_COMPLAINT_STATES.includes(c.state)
   ).length;
-  const unreconciledCount = payouts.filter((p) => p.status !== "MATCHED").length;
+  const unreconciledCount = payouts.filter(
+    (p) => p.status !== "MATCHED" && p.resolutionState !== "RESOLVED"
+  ).length;
 
   const navBadge = (id: View): number | null => {
     if (id === "complaints") {
@@ -832,19 +838,27 @@ export function AppShell() {
               <BuyerView
                 user={currentUser}
                 orders={orders}
-                onAction={async (action, id, version) => {
-                  await handleOrderAction(action, id, version);
-                }}
+                onAction={(action, id, version, details) =>
+                  handleOrderAction(action, id, version, details)
+                }
                 busyId={busyOrderId}
                 onReportIssue={handleReportIssue}
                 onWriteReview={handleWriteReview}
+                focusOrderRef={orderFocusRef}
+                onFocusConsumed={() => setOrderFocusRef(null)}
               />
             )}
             {role === "buyer" && view === "orders" && (
               <BuyerOrders
                 orders={orders}
+                onAction={(action, id, version, details) =>
+                  handleOrderAction(action, id, version, details)
+                }
+                busyId={busyOrderId}
                 onReportIssue={handleReportIssue}
                 onWriteReview={handleWriteReview}
+                focusOrderRef={orderFocusRef}
+                onFocusConsumed={() => setOrderFocusRef(null)}
               />
             )}
             {role !== "buyer" && view === "overview" && (
@@ -861,13 +875,15 @@ export function AppShell() {
               <OrdersView
                 role={role}
                 orders={orders}
-                onAction={async (action, id, version) => {
-                  await handleOrderAction(action, id, version);
-                }}
+                onAction={(action, id, version, details) =>
+                  handleOrderAction(action, id, version, details)
+                }
                 onNavigate={navigate}
                 busyId={busyOrderId}
                 onReportIssue={role === "merchant" ? handleReportIssue : undefined}
                 onWriteReview={role === "merchant" ? handleWriteReview : undefined}
+                focusOrderRef={orderFocusRef}
+                onFocusConsumed={() => setOrderFocusRef(null)}
               />
             )}
             {view === "complaints" && role !== "finance" && (
@@ -894,10 +910,24 @@ export function AppShell() {
               />
             )}
             {(role === "merchant" || role === "finance") && view === "finance" && (
-              <FinanceView payouts={payouts} summary={payoutSummary} />
+              <FinanceView
+                payouts={payouts}
+                summary={payoutSummary}
+                onToast={showToast}
+                onChanged={() => {
+                  if (currentUser) void refreshForUser(currentUser);
+                }}
+              />
             )}
             {role === "merchant" && view === "catalog" && (
-              <CatalogView products={products} links={links} onToast={(m) => showToast(m)} />
+              <CatalogView
+                products={products}
+                links={links}
+                onToast={showToast}
+                onChanged={() => {
+                  if (currentUser) void refreshForUser(currentUser);
+                }}
+              />
             )}
           </main>
         </div>

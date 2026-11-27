@@ -1,15 +1,24 @@
 import type { ComplaintCategory, DesiredOutcome, Responsibility, Severity } from "./complaints";
 import type { ReviewDirection, ReviewState } from "./reviews";
 import type { CategoryAverage, RatingSummary, ReliabilityProfile } from "./trust";
+import {
+  ALLOWED_ORDER_TRANSITIONS as FULFILMENT_TRANSITIONS,
+  ORDER_ACTION_ROLES as FULFILMENT_ACTION_ROLES,
+  canPerformOrderAction as canDriveOrderAction,
+  resolveOrderTransition as resolveFulfilmentTransition,
+  type ActorRole,
+  type DisputeState,
+  type InventoryState,
+  type OrderState as FulfilmentState,
+  type PaymentState,
+  type ReconciliationState
+} from "./fulfillment.ts";
 
-export type Role = "merchant" | "buyer" | "finance" | "admin";
-export type OrderState =
-  | "CONFIRMED"
-  | "APPROVED"
-  | "DISPATCHED"
-  | "ATTEMPT_FAILED"
-  | "DELIVERED"
-  | "RETURNED";
+export type { ActionRule, ActorRole, DisputeState, InventoryState, PaymentState, ReconciliationState } from "./fulfillment.ts";
+export { ORDER_ACTIONS, availableOrderActions } from "./fulfillment.ts";
+
+export type Role = ActorRole;
+export type OrderState = FulfilmentState;
 export type CaseState = "OPEN" | "IN_REVIEW" | "APPEALED" | "RESOLVED" | "WITHDRAWN";
 export type CaseCategory =
   | "UNKNOWN"
@@ -44,6 +53,23 @@ export type OrderLine = {
   quantity: number;
   unitPriceMinor: number;
   lineTotalMinor?: number;
+  /** Snapshot of the sold product, frozen at confirmation. */
+  productId?: string | null;
+  sku?: string | null;
+};
+
+/** One immutable entry in an order's audit history. */
+export type OrderEvent = {
+  id: string;
+  eventType: string;
+  actorRole: "merchant" | "buyer" | "finance" | "admin" | "system";
+  actorRef: string;
+  actorName?: string | null;
+  fromState: OrderState | null;
+  toState: OrderState | null;
+  reason: string | null;
+  metadata: Record<string, unknown>;
+  createdAt: string;
 };
 
 export type Order = {
@@ -57,12 +83,29 @@ export type Order = {
   item: string;
   courier?: string | null;
   waybill?: string | null;
+  courierChargeMinor?: number | null;
+  attemptCount?: number;
   updated: string;
   created?: string;
+  confirmedAt?: string | null;
+  approvedAt?: string | null;
+  dispatchedAt?: string | null;
+  deliveredAt?: string | null;
+  returnedAt?: string | null;
+  cancelledAt?: string | null;
+  cancellationReason?: string | null;
+  rejectionReason?: string | null;
+  paymentState?: PaymentState;
+  reconciliationState?: ReconciliationState;
+  disputeState?: DisputeState;
+  inventoryState?: InventoryState;
   attention?: string;
   version?: number;
+  store?: string;
+  checkoutLinkId?: string | null;
   address?: OrderAddress;
   items?: OrderLine[];
+  events?: OrderEvent[];
 };
 
 export type Case = {
@@ -276,7 +319,7 @@ export type NotificationItem = {
   id: string;
   title: string;
   body: string;
-  targetView: "complaints" | "reviews";
+  targetView: "complaints" | "reviews" | "orders";
   targetId: string;
   readAt: string | null;
   createdAt: string;
@@ -287,6 +330,8 @@ export type Payout = {
   waybill: string;
   payoutRef: string;
   orderRef?: string | null;
+  courier?: string | null;
+  importBatch?: string | null;
   gross: number;
   deduction: number;
   net: number;
@@ -295,6 +340,11 @@ export type Payout = {
   /** net - expected; null when there is no expectation. */
   variance: number | null;
   status: PayoutStatus;
+  /** PENDING until a finance user accepts the exception with a note. */
+  resolutionState: "PENDING" | "RESOLVED";
+  resolutionNote?: string | null;
+  resolvedBy?: string | null;
+  resolvedAt?: string | null;
   /** Why the row needs a disposition, or null when matched. */
   issue?: string | null;
   /** Reference of the earlier row this one duplicates. */
@@ -320,6 +370,8 @@ export type PayoutSummary = {
   overpayment: number;
   unmatchedNet: number;
   duplicateNet: number;
+  /** Cash a finance user has verified, i.e. matched or resolved exceptions. */
+  verifiedSettled: number;
 };
 
 export function emptyPayoutSummary(): PayoutSummary {
@@ -340,7 +392,8 @@ export function emptyPayoutSummary(): PayoutSummary {
     shortfall: 0,
     overpayment: 0,
     unmatchedNet: 0,
-    duplicateNet: 0
+    duplicateNet: 0,
+    verifiedSettled: 0
   };
 }
 
@@ -349,7 +402,13 @@ export type ProductSummary = {
   name: string;
   description: string;
   unitPriceMinor: number;
+  sku: string | null;
+  imageUrl: string | null;
+  stockQuantity: number;
+  reservedQuantity: number;
   active: boolean;
+  archived: boolean;
+  createdAt: string;
 };
 
 export type CheckoutLinkSummary = {
@@ -357,13 +416,25 @@ export type CheckoutLinkSummary = {
   token: string;
   storeName: string;
   storeSlug: string;
+  productId: string;
   productName: string;
   productDescription: string;
+  productSku: string | null;
   unitPriceMinor: number;
   deliveryFeeMinor: number;
+  quantity: number;
+  maxUses: number | null;
+  usedCount: number;
+  singleUse: boolean;
+  customerLabel: string | null;
+  note: string | null;
   active: boolean;
   expiresAt: string | null;
   expired: boolean;
+  exhausted: boolean;
+  /** Confirmed orders created through this exact link. */
+  orderCount: number;
+  createdAt: string;
 };
 
 export type OrderLineToTotal = {
@@ -589,15 +660,23 @@ export function validateCreateOrderPayload(
       : "kavindu-stores";
 
   if (typeof raw.token === "string" && raw.token.trim().length > 0) {
-    const qty = raw.quantity ?? 1;
-    if (typeof qty !== "number" || !Number.isInteger(qty) || qty < 1 || qty > 20) {
-      return { ok: false, error: "Quantity must be an integer between 1 and 20." };
+    let quantity: number | undefined;
+    if (raw.quantity !== undefined) {
+      if (
+        typeof raw.quantity !== "number" ||
+        !Number.isInteger(raw.quantity) ||
+        raw.quantity < 1 ||
+        raw.quantity > 20
+      ) {
+        return { ok: false, error: "Quantity must be an integer between 1 and 20." };
+      }
+      quantity = raw.quantity;
     }
     return {
       ok: true,
       data: {
         token: raw.token.trim(),
-        quantity: qty,
+        quantity,
         storeSlug,
         buyerName,
         buyerPhone,
@@ -625,24 +704,18 @@ export function validateCreateOrderPayload(
   };
 }
 
-export const ALLOWED_ORDER_TRANSITIONS: Record<string, { from: OrderState; to: OrderState }> = {
-  approve: { from: "CONFIRMED", to: "APPROVED" },
-  reattempt: { from: "ATTEMPT_FAILED", to: "DISPATCHED" }
-};
+export const ALLOWED_ORDER_TRANSITIONS: Record<string, { from: OrderState; to: OrderState }> =
+  FULFILMENT_TRANSITIONS;
 
 /**
  * Roles allowed to drive each order transition. Approval is a store decision;
- * a reattempt may be requested by the merchant or by the buyer who owns the
+ * cancellation and recovery requests may come from the buyer who owns the
  * parcel. Finance and admin roles are read-only for order state.
  */
-export const ORDER_ACTION_ROLES: Record<string, readonly Role[]> = {
-  approve: ["merchant"],
-  reattempt: ["merchant", "buyer"]
-};
+export const ORDER_ACTION_ROLES: Record<string, readonly Role[]> = FULFILMENT_ACTION_ROLES;
 
 export function canPerformOrderAction(role: Role, action: string): boolean {
-  const roles = ORDER_ACTION_ROLES[action];
-  return roles ? roles.includes(role) : false;
+  return canDriveOrderAction(role, action);
 }
 
 /**
@@ -682,18 +755,7 @@ export function resolveOrderTransition(
   currentState: OrderState,
   action: string
 ): { ok: true; nextState: OrderState } | { ok: false; status: number; error: string } {
-  const rule = ALLOWED_ORDER_TRANSITIONS[action];
-  if (!rule) {
-    return { ok: false, status: 400, error: `Unsupported order action '${action}'.` };
-  }
-  if (currentState !== rule.from) {
-    return {
-      ok: false,
-      status: 409,
-      error: `Cannot '${action}' order from state '${currentState}'; expected '${rule.from}'.`
-    };
-  }
-  return { ok: true, nextState: rule.to };
+  return resolveFulfilmentTransition(currentState, action);
 }
 
 export const ALLOWED_CASE_CATEGORIES: readonly CaseCategory[] = [

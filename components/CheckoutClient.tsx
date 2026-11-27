@@ -22,6 +22,12 @@ export interface CheckoutLinkProps {
   productDescription: string;
   unitPriceMinor: number;
   deliveryFeeMinor: number;
+  /** Quantity the merchant configured on this link. */
+  quantity: number;
+  /** A personal or single-use link fixes the quantity. */
+  fixedQuantity: boolean;
+  maxQuantity: number;
+  customerLabel: string | null;
 }
 
 interface ConfirmedOrder {
@@ -56,7 +62,7 @@ export function CheckoutClient({
   const [submitted, setSubmitted] = useState(false);
   const [step, setStep] = useState<"details" | "otp">("details");
 
-  const [quantity, setQuantity] = useState(1);
+  const [quantity, setQuantity] = useState(link?.quantity ?? 1);
   const [recipientName, setRecipientName] = useState("Nadeesha Perera");
   const [phone, setPhone] = useState("+94 77 234 8891");
   const [addressLine1, setAddressLine1] = useState("No. 18, Flower Road");
@@ -299,6 +305,15 @@ export function CheckoutClient({
                 <span>List price · set by the store</span>
               </div>
               <div className="checkout-panel-body">
+                {link.customerLabel && (
+                  <div className="notice info" style={{ marginBottom: 14 }}>
+                    <ShieldCheck />
+                    <span>
+                      Personal link prepared for <strong>{link.customerLabel}</strong>. The item and
+                      quantity on this link are fixed.
+                    </span>
+                  </div>
+                )}
                 <div className="product-row">
                   <div className="product-art" aria-hidden="true">
                     <ShoppingBag />
@@ -310,17 +325,28 @@ export function CheckoutClient({
                   </div>
                   <div className="field qty-field">
                     <label htmlFor="checkout-qty">Qty</label>
-                    <select
-                      id="checkout-qty"
-                      value={quantity}
-                      onChange={(event) => setQuantity(Number(event.target.value))}
-                    >
-                      {[1, 2, 3, 4, 5].map((q) => (
-                        <option key={q} value={q}>
-                          {q}
-                        </option>
-                      ))}
-                    </select>
+                    {link.fixedQuantity ? (
+                      <input
+                        id="checkout-qty"
+                        name="quantity"
+                        value={link.quantity}
+                        readOnly
+                        aria-readonly="true"
+                      />
+                    ) : (
+                      <select
+                        id="checkout-qty"
+                        name="quantity"
+                        value={quantity}
+                        onChange={(event) => setQuantity(Number(event.target.value))}
+                      >
+                        {Array.from({ length: link.maxQuantity }, (_, index) => index + 1).map((q) => (
+                          <option key={q} value={q}>
+                            {q}
+                          </option>
+                        ))}
+                      </select>
+                    )}
                   </div>
                 </div>
               </div>

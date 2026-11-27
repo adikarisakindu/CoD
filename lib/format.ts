@@ -85,10 +85,18 @@ export function initialsOf(name: string): string {
 const orderStateLabels: Record<OrderState, string> = {
     CONFIRMED: "Confirmed",
     APPROVED: "Approved",
+    PACKING: "Packing",
+    READY_FOR_DISPATCH: "Ready for dispatch",
     DISPATCHED: "Dispatched",
-    ATTEMPT_FAILED: "Attempt failed",
+    IN_TRANSIT: "In transit",
+    OUT_FOR_DELIVERY: "Out for delivery",
     DELIVERED: "Delivered",
-    RETURNED: "Returned"
+    ATTEMPT_FAILED: "Attempt failed",
+    RETURN_REQUESTED: "Return requested",
+    RETURN_IN_TRANSIT: "Return in transit",
+    RETURNED: "Returned",
+    CANCELLED: "Cancelled",
+    REJECTED: "Rejected"
 };
 
 const caseStateLabels: Record<CaseState, string> = {
@@ -127,11 +135,16 @@ export function orderTone(state: OrderState): Tone {
         case "DELIVERED":
             return "ok";
         case "ATTEMPT_FAILED":
+        case "RETURN_REQUESTED":
             return "warn";
         case "RETURNED":
+        case "CANCELLED":
+        case "REJECTED":
             return "danger";
         case "CONFIRMED":
         case "APPROVED":
+        case "PACKING":
+        case "READY_FOR_DISPATCH":
             return "accent";
         default:
             return "neutral";

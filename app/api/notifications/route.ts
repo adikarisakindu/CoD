@@ -21,7 +21,7 @@ export async function GET(request: NextRequest) {
             id: string;
             title: string;
             body: string;
-            target_view: "complaints" | "reviews";
+            target_view: "complaints" | "reviews" | "orders";
             target_id: string;
             read_at: string | null;
             created_at: string;
@@ -92,10 +92,11 @@ export async function PATCH(request: NextRequest) {
     }
 
     try {
+        const includeTest = isTestRequest(request);
         if (markAll) {
             await db.query(
-                "UPDATE notifications SET read_at = NOW() WHERE recipient_ref = $1 AND read_at IS NULL",
-                [auth.user.userId]
+                "UPDATE notifications SET read_at = NOW() WHERE recipient_ref = $1 AND read_at IS NULL AND (NOT is_test OR $2)",
+                [auth.user.userId, includeTest]
             );
         } else {
             await db.query(
@@ -105,8 +106,8 @@ export async function PATCH(request: NextRequest) {
         }
 
         const unread = await db.query<{ count: number }>(
-            "SELECT count(*)::int AS count FROM notifications WHERE recipient_ref = $1 AND read_at IS NULL",
-            [auth.user.userId]
+            "SELECT count(*)::int AS count FROM notifications WHERE recipient_ref = $1 AND read_at IS NULL AND (NOT is_test OR $2)",
+            [auth.user.userId, includeTest]
         );
 
         return NextResponse.json(

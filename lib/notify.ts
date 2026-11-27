@@ -20,7 +20,7 @@ export type NotificationDraft = {
     recipientRole: string;
     title: string;
     body: string;
-    targetView: "complaints" | "reviews";
+    targetView: "complaints" | "reviews" | "orders";
     targetId: string;
     isTest: boolean;
 };

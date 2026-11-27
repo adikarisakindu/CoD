@@ -15,6 +15,7 @@ export type {
   NotificationItem,
   Order,
   OrderAddress,
+  OrderEvent,
   OrderState,
   Payout,
   PayoutStatus,

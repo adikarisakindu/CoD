@@ -48,6 +48,22 @@ async function waitForJson(url, timeoutMs = 20000) {
  * deliberately not 9222 (which a normal desktop Chrome session may occupy).
  */
 export async function launchBrowser({ port = 9333 } = {}) {
+    // A crashed run can leave its headless Chrome holding the debugging port. A
+    // new Chrome would then fail to bind while waitForJson happily attached to
+    // the stale browser, so two suites would drive one tab. Refuse instead.
+    try {
+        const occupied = await fetch(`http://127.0.0.1:${port}/json/version`, {
+            signal: AbortSignal.timeout(1000)
+        });
+        if (occupied.ok) {
+            throw new Error(
+                `The CDP port ${port} is already in use by a leftover Chrome. Close it or set CDP_PORT to a free port.`
+            );
+        }
+    } catch (error) {
+        if (error instanceof Error && error.message.includes("already in use")) throw error;
+    }
+
     const exe = chromePath();
     const profile = mkdtempSync(path.join(tmpdir(), "cod-chrome-"));
     const child = spawn(
@@ -363,7 +379,7 @@ class Page {
 
     async screenshot(filePath) {
         mkdirSync(path.dirname(filePath), { recursive: true });
-        const { data } = await this.send("Page.captureScreenshot", { format: "png" });
+        const { data } = await this.send("Page.captureScreenshot", { format: "png" }, 45000);
         writeFileSync(filePath, Buffer.from(data, "base64"));
     }
 

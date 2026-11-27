@@ -25,6 +25,9 @@ async function seed() {
 
     console.log("Resetting existing tables if needed...");
     await client.query(`
+      DROP TABLE IF EXISTS payout_events CASCADE;
+      DROP TABLE IF EXISTS order_events CASCADE;
+      DROP TABLE IF EXISTS schema_migrations CASCADE;
       DROP TABLE IF EXISTS notifications CASCADE;
       DROP TABLE IF EXISTS review_events CASCADE;
       DROP TABLE IF EXISTS review_appeals CASCADE;
@@ -35,6 +38,7 @@ async function seed() {
       DROP TABLE IF EXISTS complaint_evidence CASCADE;
       DROP TABLE IF EXISTS complaint_messages CASCADE;
       DROP TABLE IF EXISTS order_requests CASCADE;
+      DROP TABLE IF EXISTS store_members CASCADE;
       DROP TABLE IF EXISTS payouts CASCADE;
       DROP TABLE IF EXISTS cases CASCADE;
       DROP TABLE IF EXISTS checkout_links CASCADE;
@@ -64,35 +68,66 @@ async function seed() {
     `);
     const storeId = storeRes.rows[0].id;
 
+    // Merchant and finance identities are bound to this store so every API can
+    // scope reads and writes to an authorised store instead of trusting the UI.
+    for (const [userRef, memberRole] of [
+      ["demo-owner", "owner"],
+      ["demo-finance", "staff"]
+    ] as const) {
+      await client.query(
+        "INSERT INTO store_members (store_id, user_ref, role) VALUES ($1, $2, $3)",
+        [storeId, userRef, memberRole]
+      );
+    }
+
     const productsData = [
       {
         name: "Linen co-ord set",
         description: "Breathable everyday two-piece · tailored Sri Lankan linen",
-        unitPriceMinor: 685000
+        unitPriceMinor: 685000,
+        sku: "KS-LINEN-01",
+        stock: 24,
+        imageUrl: null as string | null
       },
       {
         name: "Wireless earbuds",
         description: "Noise-isolating · USB-C charging case",
-        unitPriceMinor: 1290000
+        unitPriceMinor: 1290000,
+        sku: "KS-AUDIO-02",
+        stock: 12,
+        imageUrl: null as string | null
       },
       {
         name: "Vitamin C serum",
         description: "30ml brightening serum · sealed glass dropper",
-        unitPriceMinor: 435000
+        unitPriceMinor: 435000,
+        sku: "KS-CARE-03",
+        stock: 40,
+        imageUrl: null as string | null
       }
     ];
 
     const productMap = new Map<string, string>();
+    const productSkuMap = new Map<string, string>();
     for (const product of productsData) {
       const res = await client.query<{ id: string }>(
         `
-          INSERT INTO products (store_id, name, description, unit_price_minor)
-          VALUES ($1, $2, $3, $4)
+          INSERT INTO products (store_id, name, description, unit_price_minor, sku, stock_quantity, image_url)
+          VALUES ($1, $2, $3, $4, $5, $6, $7)
           RETURNING id;
         `,
-        [storeId, product.name, product.description, product.unitPriceMinor]
+        [
+          storeId,
+          product.name,
+          product.description,
+          product.unitPriceMinor,
+          product.sku,
+          product.stock,
+          product.imageUrl
+        ]
       );
       productMap.set(product.name, res.rows[0].id);
+      productSkuMap.set(product.name, product.sku);
     }
 
     const linksData = [
@@ -141,9 +176,11 @@ async function seed() {
             unit_price_minor,
             delivery_fee_minor,
             active,
-            expires_at
+            expires_at,
+            quantity,
+            customer_label
           )
-          VALUES ($1, $2, $3, $4, $5, $6, $7);
+          VALUES ($1, $2, $3, $4, $5, $6, $7, 1, NULL);
         `,
         [
           link.token,
@@ -308,6 +345,13 @@ async function seed() {
     console.log("Seeding baseline orders, lines, and address snapshots...");
     for (const ord of ordersData) {
       const buyerId = userMap.get(ord.buyer)!;
+      const dispatched = !["CONFIRMED", "APPROVED"].includes(ord.state);
+      const inventoryState = ord.state === "RETURNED"
+        ? "RETURNED"
+        : dispatched
+          ? "DISPATCHED"
+          : "NONE";
+      const paymentState = ["DELIVERED", "RETURNED"].includes(ord.state) ? "COLLECTED" : "PENDING";
 
       const ordRes = await client.query<{ id: string }>(
         `
@@ -320,12 +364,36 @@ async function seed() {
             state,
             courier,
             waybill,
-            confirmed_at
+            confirmed_at,
+            payment_state,
+            inventory_state,
+            dispatched_at,
+            delivered_at,
+            returned_at
           )
-          VALUES ($1, $2, $3, 'LKR', $4, $5, $6, $7, NOW())
+          VALUES (
+            $1, $2, $3, 'LKR', $4, $5, $6, $7, NOW() - interval '6 days',
+            $8, $9,
+            CASE WHEN $10 THEN NOW() - interval '4 days' ELSE NULL END,
+            CASE WHEN $11 THEN NOW() - interval '1 day' ELSE NULL END,
+            CASE WHEN $12 THEN NOW() - interval '2 days' ELSE NULL END
+          )
           RETURNING id;
         `,
-        [ord.ref, storeId, buyerId, ord.totalMinor, ord.state, ord.courier, ord.waybill]
+        [
+          ord.ref,
+          storeId,
+          buyerId,
+          ord.totalMinor,
+          ord.state,
+          ord.courier,
+          ord.waybill,
+          paymentState,
+          inventoryState,
+          dispatched,
+          ord.state === "DELIVERED",
+          ord.state === "RETURNED"
+        ]
       );
       const orderId = ordRes.rows[0].id;
       orderIdByRef.set(ord.ref, orderId);
@@ -333,12 +401,21 @@ async function seed() {
         orderIdByWaybill.set(ord.waybill, orderId);
       }
 
+      // The snapshot keeps the product identity and SKU that were sold, while
+      // item_name and unit_price_minor stay frozen even if the product changes.
       await client.query(
         `
-          INSERT INTO order_lines (order_id, item_name, quantity, unit_price_minor)
-          VALUES ($1, $2, $3, $4);
+          INSERT INTO order_lines (order_id, item_name, quantity, unit_price_minor, product_id, sku)
+          VALUES ($1, $2, $3, $4, $5, $6);
         `,
-        [orderId, ord.item, ord.quantity, ord.unitPriceMinor]
+        [
+          orderId,
+          ord.item,
+          ord.quantity,
+          ord.unitPriceMinor,
+          productMap.get(ord.item) ?? null,
+          productSkuMap.get(ord.item) ?? null
+        ]
       );
 
       await client.query(
@@ -355,6 +432,47 @@ async function seed() {
         `,
         [orderId, ord.buyer, ord.address, ord.city, ord.district, ord.phone]
       );
+
+      // A short but complete audit trail so the timeline view has real history.
+      const eventStates: string[] = ["CONFIRMED"];
+      if (ord.state !== "CONFIRMED") eventStates.push("APPROVED");
+      if (["DISPATCHED", "ATTEMPT_FAILED", "DELIVERED", "RETURNED"].includes(ord.state)) {
+        eventStates.push("DISPATCHED");
+      }
+      if (ord.state === "ATTEMPT_FAILED") eventStates.push("ATTEMPT_FAILED");
+      if (ord.state === "DELIVERED") {
+        eventStates.push("IN_TRANSIT", "OUT_FOR_DELIVERY", "DELIVERED");
+      }
+      if (ord.state === "RETURNED") {
+        eventStates.push("IN_TRANSIT", "RETURN_REQUESTED", "RETURN_IN_TRANSIT", "RETURNED");
+      }
+
+      let hourOffset = 0;
+      for (const eventState of eventStates) {
+        hourOffset += 8;
+        await client.query(
+          `
+            INSERT INTO order_events (
+              order_id, event_type, actor_role, actor_ref, from_state, to_state, metadata, created_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, NOW() - interval '6 days' + ($8 || ' hours')::interval)
+          `,
+          [
+            orderId,
+            eventState === "CONFIRMED" ? "order.confirmed" : `order.${eventState.toLowerCase()}`,
+            eventState === "CONFIRMED" ? "system" : "merchant",
+            eventState === "CONFIRMED" ? "storefront" : "demo-owner",
+            null,
+            eventState,
+            JSON.stringify(
+              eventState === "DISPATCHED"
+                ? { courier: ord.courier, waybill: ord.waybill, manual: true }
+                : {}
+            ),
+            String(hourOffset)
+          ]
+        );
+      }
     }
 
     console.log("Seeding complaints with conversation, evidence and audit trails...");
