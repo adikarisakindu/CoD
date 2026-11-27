@@ -2,36 +2,100 @@
 
 COD Master is a runnable academic prototype for evidence-led COD order operations, delivery recovery, and payout reconciliation.
 
-## Run locally
+## Current status
 
-Requirements: Node.js 20.9+ and npm.
+The ten-phase functional-completeness mandate is implemented and verified: catalogue and checkout links, the full fulfilment state machine, inventory, buyer flows, two-party complaints, double-blind reviews, payout reconciliation, and the admin workspace. Architecture, schema, API surface, known limitations and future priorities are documented in [PROJECT_HANDOVER.md](PROJECT_HANDOVER.md).
+
+## Requirements
+
+- Node.js 20.9 or newer (verified on Node 24)
+- npm (the lockfile is committed)
+- PostgreSQL 17 running locally
+- Google Chrome, only for the browser suites (set `CHROME_PATH` if it is not in a standard location)
+
+## Setup
 
 ```powershell
 npm install
-npm run db:seed
+# create .env.local with DATABASE_URL (and SESSION_SECRET for production mode)
+npm run db:seed      # DESTRUCTIVE: drops and rebuilds the demo schema, then seeds it
 npm run typecheck
 npm test
 npm run build
 npm run start -- -p 3000
 ```
 
-The shell, role workspaces and commerce flows have permanent browser regression suites that drive a headless Chrome through real pointer and keyboard events. `npm run test:browser` resets the demo dataset with `db:seed` first, so every run starts from the same seeded baseline, then executes the sidebar suite and the commerce suite against the production server on port 3000:
-
-```powershell
-npm run test:browser
-```
-
-`db:cleanup-test` removes only rows written by automated runs (`is_test = true`), such as the API integration fixtures, and never touches operator-entered demo data. Screenshots and a JSON report are written to `tests/browser/artifacts/` (ignored by git).
-
-Before starting the app, set the local-only `DATABASE_URL` in `.env.local` using the dedicated `cod_master_app` PostgreSQL user. Never commit that file or place its password in `.env.example`.
-
 Open:
 
 - Dashboard: http://localhost:3000/
 - Public checkout demo: http://localhost:3000/buy/demo
-- Database read-only check: http://localhost:3000/api/db-check
+- Database check (admin session required): http://localhost:3000/api/db-check
 
-The dashboard role switcher previews merchant, finance, buyer, and platform-admin views. The local demo uses synthetic data only. The checkout OTP is intentionally simulated with `123456`; no real message is sent.
+The dashboard role switcher previews merchant, finance, buyer, and platform-admin views. All local data is synthetic. The checkout verification code is simulated (`DEMO_OTP`, default `123456`); no message is sent.
+
+## Environment variables
+
+Set these in `.env.local`, which is git-ignored. Never commit that file and never place real values in `.env.example`.
+
+| Variable | Required | Default | Purpose |
+| --- | --- | --- | --- |
+| `DATABASE_URL` | Yes | none | PostgreSQL connection string used by the app, seed, migrations and tests. |
+| `SESSION_SECRET` | In production | development fallback | HMAC key for the session cookie; must be 32+ characters in production. |
+| `DEMO_MODE` | No | `true` outside production, `false` in production | Enables demo identity switching and test-row creation. |
+| `NEXT_PUBLIC_DEMO_MODE` | No | mirrors `DEMO_MODE` | Client-visible demo flag. |
+| `DEMO_OTP` | No | `123456` | Simulated checkout verification code. |
+| `NEXT_PUBLIC_APP_NAME` | No | `COD Master` | Branding placeholder, not currently read by runtime code. |
+
+Test-only variables: `INTEGRATION=1` enables the live API suite, `API_BASE_URL` overrides its target (default `http://localhost:3000`), and `CHROME_PATH` points the browser harness at Chrome. Rotating `SESSION_SECRET` invalidates existing session cookies.
+
+## Restart the application
+
+```powershell
+# find and stop the process serving port 3000
+Get-NetTCPConnection -LocalPort 3000 -State Listen | Select-Object OwningProcess
+Stop-Process -Id <pid>
+
+# production mode
+npm run build
+npm run start -- -p 3000
+
+# or development mode
+npm run dev
+```
+
+## Restart the database
+
+The demo uses the Windows service `postgresql-x64-17` (database `cod_master_local`, user `cod_master_app`).
+
+```powershell
+Get-Service postgresql-x64-17
+Restart-Service postgresql-x64-17   # requires an elevated shell
+& "C:\Program Files\PostgreSQL\17\bin\psql.exe" -U cod_master_app -d cod_master_local -c "select 1"
+```
+
+`psql` is not on `PATH` on this machine; use the absolute path above. The password is only in `.env.local`.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `npm run dev` | Next.js development server. |
+| `npm run build` | Production build. |
+| `npm run start -- -p 3000` | Serve the production build. |
+| `npm run typecheck` | TypeScript strict check. |
+| `npm test` | Unit tests (the live API suite is skipped unless `INTEGRATION=1`). |
+| `npm run test:integration` | Live API suite; needs a running server and `INTEGRATION=1`. |
+| `npm run test:browser` | Reseeds the demo database, then runs both browser suites against port 3000. |
+| `npm run db:migrate` | Non-destructive migration runner. |
+| `npm run db:seed` | Destructive demo reset: drops and rebuilds the schema, then seeds. |
+| `npm run db:cleanup-test` | Deletes only `is_test` rows written by automated runs. |
+
+Browser suites write screenshots and a JSON report to `tests/browser/artifacts/` (git-ignored). `db:cleanup-test` never touches operator-entered demo data.
+
+## Operational notes
+
+- `npm run lint` does not work: Next.js 16 removed `next lint` and no ESLint configuration is installed. Use `npm run typecheck`.
+- `db:seed` also drops the `schema_migrations` ledger. A later `db:migrate` re-baselines migrations 001-004, re-runs 005 (idempotent) and runs 006, which raises any product with zero stock and zero reservations to 100 units. See [PROJECT_HANDOVER.md](PROJECT_HANDOVER.md) for details.
 
 ## Demo accounts
 
