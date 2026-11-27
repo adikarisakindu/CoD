@@ -1,329 +1,455 @@
 "use client";
 
+import { AlertCircle, ArrowUpRight, ChevronRight, ShieldCheck } from "lucide-react";
+import type { Complaint, Order, OrderState, Payout, PayoutSummary, Role } from "@/lib/demo";
 import {
-  AlertCircle,
-  BriefcaseBusiness,
-  ChevronRight,
-  CircleDollarSign,
-  ShieldCheck,
-  ShoppingBag,
-  Truck
-} from "lucide-react";
-import { currency, statusClass, type Case, type Order, type Payout, type Role } from "@/lib/demo";
+  caseStateLabel,
+  complaintCategoryLabel,
+  money,
+  orderStateLabel,
+  orderTone,
+  payoutStatusLabel,
+  percent,
+  plural,
+  responsibilityLabel
+} from "@/lib/format";
+import { buildAttentionQueue, computeDeliveryMetrics } from "@/lib/metrics";
 import { Metric } from "./Metric";
 import { PageHeading, type View } from "./PageHeading";
+
+type Group = {
+  key: string;
+  label: string;
+  states: OrderState[];
+  color: string;
+};
+
+const pipelineGroups: Group[] = [
+  { key: "delivered", label: "Delivered", states: ["DELIVERED"], color: "var(--chart-1)" },
+  {
+    key: "progress",
+    label: "In progress",
+    states: ["CONFIRMED", "APPROVED", "DISPATCHED"],
+    color: "var(--chart-2)"
+  },
+  { key: "recovery", label: "Attempt failed", states: ["ATTEMPT_FAILED"], color: "var(--chart-3)" },
+  { key: "returned", label: "Returned", states: ["RETURNED"], color: "var(--chart-5)" }
+];
 
 export function Overview({
   role,
   orders,
-  cases,
+  complaints,
   payouts,
+  summary,
   onNavigate
 }: {
   role: Role;
   orders: Order[];
-  cases: Case[];
+  complaints: Complaint[];
   payouts: Payout[];
+  summary: PayoutSummary;
   onNavigate: (view: View) => void;
 }) {
   const totalOrders = orders.length;
-  const deliveredCount = orders.filter((item) => item.state === "DELIVERED").length;
-  const inTransitCount = orders.filter((item) =>
-    ["CONFIRMED", "APPROVED", "DISPATCHED"].includes(item.state)
-  ).length;
-  const recoveryCount = orders.filter((item) => item.state === "ATTEMPT_FAILED").length;
-  const returnedCount = orders.filter((item) => item.state === "RETURNED").length;
+  const totalValue = orders.reduce((sum, item) => sum + item.total, 0);
 
-  const deliveryRate =
-    totalOrders > 0 ? ((deliveredCount / totalOrders) * 100).toFixed(1) : "0.0";
+  // Completion counts every order in scope; success counts only settled ones.
+  const delivery = computeDeliveryMetrics(orders);
 
-  const pendingPayouts = payouts.filter((item) => item.status !== "MATCHED");
-  const codToReconcile = pendingPayouts.reduce((sum, item) => sum + item.net, 0);
-  const openCases = cases.filter((item) => item.state !== "RESOLVED");
-  const attention =
+  const attention = buildAttentionQueue({ role, complaints, payouts });
+
+  // Only a human resolution may count against anyone. Open, appealed and
+  // withdrawn threads are listed but explicitly excluded from trust figures.
+  const resolvedComplaints = complaints.filter((item) => item.state === "RESOLVED");
+  const excludedComplaints = complaints.filter(
+    (item) => item.state === "OPEN" || item.state === "IN_REVIEW" || item.state === "APPEALED"
+  );
+
+  const isFinance = role === "finance";
+
+  const heading =
     role === "finance"
-      ? pendingPayouts.length
+      ? {
+        eyebrow: "COD control",
+        title: "Reconciliation overview",
+        description:
+          "Expected remittance, reported payouts and courier deductions, kept separate until a documented allocation is posted.",
+        action: "Open workbench",
+        target: "finance" as View
+      }
       : role === "admin"
-      ? openCases.length
-      : openCases.length + pendingPayouts.length;
+        ? {
+          eyebrow: "Human review",
+          title: "Complaint review overview",
+          description:
+            "Two-way evidence, counter-evidence and versioned human decisions across the assigned review queue.",
+          action: "Review complaints",
+          target: "complaints" as View
+        }
+        : {
+          eyebrow: "Store workspace",
+          title: "Order operations",
+          description:
+            "Live order value, delivery performance and cash awaiting reconciliation for this store.",
+          action: "Open order queue",
+          target: "orders" as View
+        };
 
-  const title =
-    role === "finance"
-      ? "Reconciliation at a glance"
-      : role === "admin"
-      ? "Keep every decision explainable"
-      : "Good morning, Kavindu";
+  const groups = pipelineGroups.map((group) => {
+    const rows = orders.filter((order) => group.states.includes(order.state));
+    return {
+      ...group,
+      count: rows.length,
+      value: rows.reduce((sum, order) => sum + order.total, 0)
+    };
+  });
 
-  const pct = (count: number) => `${Math.round((count / Math.max(1, totalOrders)) * 100)}%`;
 
   return (
     <>
       <PageHeading
-        eyebrow="Store workspace"
-        title={title}
-        description={
-          role === "admin"
-            ? "Review evidence, not assumptions. AI suggestions remain separate from human decisions."
-            : "A live view of orders, delivery exceptions and COD cashflow from PostgreSQL."
-        }
+        eyebrow={heading.eyebrow}
+        title={heading.title}
+        description={heading.description}
+        meta={[
+          { label: "Store", value: "Kavindu Stores" },
+          { label: "Order value", value: money(totalValue) },
+          { label: "Currency", value: orders[0]?.currency ?? "LKR" }
+        ]}
       >
         <button
           className="btn btn-primary"
-          onClick={() =>
-            onNavigate(role === "finance" ? "finance" : role === "admin" ? "admin" : "orders")
-          }
+          onClick={() => onNavigate(heading.target)}
           type="button"
         >
-          <BriefcaseBusiness />
-          {role === "finance"
-            ? "Open workbench"
-            : role === "admin"
-            ? "Review cases"
-            : "View order queue"}
+          {heading.action}
+          <ArrowUpRight />
         </button>
       </PageHeading>
 
-      <div className="metric-grid">
-        <Metric
-          icon={ShoppingBag}
-          label="Orders in scope"
-          value={String(totalOrders)}
-          note={`${inTransitCount} active · ${deliveredCount} delivered`}
-        />
-        <Metric
-          icon={Truck}
-          label="Delivery rate"
-          value={`${deliveryRate}%`}
-          note={`${deliveredCount} of ${totalOrders} orders delivered`}
-          tone="green"
-        />
-        <Metric
-          icon={CircleDollarSign}
-          label="COD to reconcile"
-          value={currency(codToReconcile)}
-          note={`${pendingPayouts.length} payout row${pendingPayouts.length === 1 ? "" : "s"} need review`}
-          tone="amber"
-        />
-        <Metric
-          icon={AlertCircle}
-          label="Open attention"
-          value={String(attention)}
-          note={
-            role === "finance"
-              ? "Payout rows requiring disposition"
-              : role === "admin"
-              ? "Cases awaiting review"
-              : "Across delivery and finance"
-          }
-        />
+      <div className="figures">
+        {isFinance ? (
+          <>
+            <Metric
+              label="Matched"
+              value={money(summary.matchedNet)}
+              note={`${summary.matchedCount} ${plural(summary.matchedCount, "line")} at exact match`}
+              tone="accent"
+            />
+            <Metric
+              label="Needs review"
+              value={money(summary.netPaid - summary.matchedNet)}
+              note={`${summary.exceptionCount} short, overpaid, duplicate or unmatched`}
+            />
+            <Metric
+              label="Expected net"
+              value={money(summary.expected)}
+              note={`Across ${summary.rowCount} imported ${plural(summary.rowCount, "row")}`}
+            />
+            <Metric
+              label="Courier deductions"
+              value={money(summary.deductions)}
+              note="Total reported deductions"
+            />
+          </>
+        ) : (
+          <>
+            <Metric
+              label="Delivery completion"
+              value={delivery.completionRate === null ? "—" : percent(delivery.completionRate)}
+              note={`${delivery.delivered} delivered of ${delivery.total} orders`}
+              tone="accent"
+            />
+            <Metric
+              label="Delivered-order success"
+              value={delivery.successRate === null ? "—" : percent(delivery.successRate)}
+              note={`${delivery.delivered} of ${delivery.settled} settled · ${delivery.returned} returned`}
+            />
+            <Metric
+              label="COD to reconcile"
+              value={money(summary.netPaid - summary.matchedNet)}
+              note={`${summary.exceptionCount} ${plural(summary.exceptionCount, "payout row")} pending`}
+            />
+            <Metric
+              label="Needs attention"
+              value={String(attention.length)}
+              note={
+                role === "admin"
+                  ? "Complaints awaiting human review"
+                  : "Complaints and payouts awaiting action"
+              }
+            />
+          </>
+        )}
       </div>
 
-      <div className="grid-2">
-        <div className="card">
-          <div className="card-header">
-            <div>
-              <h3>Order health</h3>
-              <p>Live distribution of this store&apos;s persisted orders</p>
-            </div>
-            <button
-              className="btn btn-secondary"
-              onClick={() => onNavigate("orders")}
-              type="button"
-            >
-              All orders <ChevronRight />
-            </button>
-          </div>
-          <div className="card-body">
-            <div className="bar-row">
-              <label>Delivered</label>
-              <div className="progress">
-                <span style={{ width: pct(deliveredCount) }} />
+      <div className="overview-grid">
+        <div className="overview-stack">
+          {!isFinance && (
+            <section className="panel" aria-labelledby="pipeline-title">
+              <div className="panel-head">
+                <div>
+                  <h2 className="panel-title" id="pipeline-title">
+                    Order pipeline
+                  </h2>
+                  <p className="panel-sub">
+                    Distribution of {totalOrders} persisted {plural(totalOrders, "order")} by state
+                  </p>
+                </div>
+                <span className="pill neutral plain">{money(totalValue)}</span>
               </div>
-              <strong>{deliveredCount}</strong>
-            </div>
-            <div className="bar-row">
-              <label>In progress</label>
-              <div className="progress">
-                <span style={{ width: pct(inTransitCount), background: "#6d83ed" }} />
+              <div className="pipeline">
+                {totalOrders === 0 ? (
+                  <p className="muted" style={{ fontSize: 12 }}>
+                    No orders in scope yet.
+                  </p>
+                ) : (
+                  <>
+                    <div
+                      className="pipeline-bar"
+                      role="img"
+                      aria-label={`Order pipeline: ${groups
+                        .filter((group) => group.count > 0)
+                        .map((group) => `${group.label} ${group.count}`)
+                        .join(", ")}`}
+                    >
+                      {groups
+                        .filter((group) => group.count > 0)
+                        .map((group) => (
+                          <span
+                            key={group.key}
+                            className="pipeline-seg"
+                            style={{
+                              width: `${(group.count / totalOrders) * 100}%`,
+                              background: group.color
+                            }}
+                          />
+                        ))}
+                    </div>
+                    <div className="legend">
+                      {groups.map((group) => (
+                        <div className="legend-row" key={group.key}>
+                          <span
+                            className="legend-swatch"
+                            style={{ background: group.color }}
+                            aria-hidden="true"
+                          />
+                          <span className="legend-name">{group.label}</span>
+                          <span className="legend-count">{group.count}</span>
+                          <span className="legend-value">{money(group.value)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </>
+                )}
               </div>
-              <strong>{inTransitCount}</strong>
-            </div>
-            <div className="bar-row">
-              <label>Recovery</label>
-              <div className="progress">
-                <span style={{ width: pct(recoveryCount), background: "#e5aa3c" }} />
+            </section>
+          )}
+
+          <section className="panel" aria-labelledby="recent-title">
+            <div className="panel-head">
+              <div>
+                <h2 className="panel-title" id="recent-title">
+                  Recent order activity
+                </h2>
+                <p className="panel-sub">Immutable order snapshots and current parcel projections</p>
               </div>
-              <strong>{recoveryCount}</strong>
+              <button className="btn btn-ghost btn-sm" onClick={() => onNavigate("orders")} type="button">
+                View all
+                <ChevronRight />
+              </button>
             </div>
-            <div className="bar-row">
-              <label>Returned</label>
-              <div className="progress">
-                <span style={{ width: pct(returnedCount), background: "#e07880" }} />
-              </div>
-              <strong>{returnedCount}</strong>
+            <div className="table-wrap">
+              <table className="data">
+                <thead>
+                  <tr>
+                    <th scope="col">Order</th>
+                    <th scope="col">Buyer</th>
+                    <th scope="col" className="num">
+                      Amount
+                    </th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Updated</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {orders.slice(0, 5).map((order) => (
+                    <tr key={order.id}>
+                      <td>
+                        <span className="cell-main">{order.id}</span>
+                        <span className="cell-sub">{order.item}</span>
+                      </td>
+                      <td>
+                        <span className="cell-main" style={{ fontVariantNumeric: "normal" }}>
+                          {order.buyer}
+                        </span>
+                        <span className="cell-sub">{order.phone}</span>
+                      </td>
+                      <td className="num nowrap">{money(order.total)}</td>
+                      <td>
+                        <span className={`pill ${orderTone(order.state)}`}>
+                          {orderStateLabel(order.state)}
+                        </span>
+                      </td>
+                      <td className="muted nowrap">{order.updated}</td>
+                    </tr>
+                  ))}
+                  {orders.length === 0 && (
+                    <tr>
+                      <td colSpan={5}>
+                        <div className="empty">No orders have been recorded for this store yet.</div>
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
             </div>
-          </div>
+          </section>
         </div>
 
-        <div className="card">
-          <div className="card-header">
-            <div>
-              <h3>Needs attention</h3>
-              <p>Prioritized by open queue state, not blame</p>
-            </div>
-            <span className="badge amber">{attention} open</span>
-          </div>
-          <div className="card-body">
-            {attention === 0 ? (
-              <div className="empty">
-                <p>No open recovery cases or unmatched payout rows.</p>
+        <div className="overview-stack">
+          <section className="panel" aria-labelledby="attention-title">
+            <div className="panel-head">
+              <div>
+                <h2 className="panel-title" id="attention-title">
+                  Needs attention
+                </h2>
+                <p className="panel-sub">Open complaints and payout exceptions in one queue</p>
               </div>
+              <span className={`pill ${attention.length > 0 ? "warn" : "ok"}`}>
+                {attention.length} open
+              </span>
+            </div>
+            {attention.length === 0 ? (
+              <div className="empty">No open complaints or payout rows need attention.</div>
             ) : (
-              <div className="timeline">
-                {role !== "finance" &&
-                  openCases.slice(0, 2).map((item) => (
-                    <div className="timeline-item" key={item.id}>
-                      <span className="timeline-dot" />
-                      <div>
-                        <h4>
-                          {item.subject} · {item.id}
-                        </h4>
-                        <p>
-                          {item.orderId} ({item.buyer}) — {item.state.replaceAll("_", " ")}.
-                        </p>
-                        <time>Category: {item.category.replaceAll("_", " ")}</time>
-                      </div>
-                    </div>
-                  ))}
-                {role !== "admin" &&
-                  pendingPayouts.slice(0, 2).map((row) => (
-                    <div className="timeline-item" key={row.id}>
-                      <span className="timeline-dot" />
-                      <div>
-                        <h4>
-                          {row.status} payout · {row.id}
-                        </h4>
-                        <p>
-                          Waybill {row.waybill} ({currency(row.net)}) requires reconciliation review.
-                        </p>
-                        <time>Statement: {row.payoutRef}</time>
-                      </div>
-                    </div>
-                  ))}
+              <div className="queue">
+                {attention.slice(0, 6).map((item) => {
+                  const title =
+                    item.kind === "complaint"
+                      ? item.title
+                      : `${payoutStatusLabel(item.status)} payout`;
+                  const meta =
+                    item.kind === "complaint"
+                      ? `${item.id} · ${item.buyer} · ${caseStateLabel(item.state)}`
+                      : `Waybill ${item.waybill} · ${money(item.net)} to review`;
+                  return (
+                    <button
+                      className="queue-item"
+                      key={`${item.kind}-${item.id}`}
+                      onClick={() => onNavigate(item.view)}
+                      type="button"
+                    >
+                      <span className="queue-copy">
+                        <span className="queue-title">{title}</span>
+                        <span className="queue-meta">{meta}</span>
+                      </span>
+                      <ChevronRight aria-hidden="true" />
+                    </button>
+                  );
+                })}
+                {attention.length > 6 && (
+                  <button
+                    className="queue-item queue-more"
+                    onClick={() => onNavigate(role === "finance" ? "finance" : "complaints")}
+                    type="button"
+                  >
+                    <span className="queue-copy">
+                      <span className="queue-title">View all {attention.length} items</span>
+                      <span className="queue-meta">Open the full queue</span>
+                    </span>
+                    <ChevronRight aria-hidden="true" />
+                  </button>
+                )}
               </div>
             )}
-          </div>
+          </section>
+
+          <section className="panel" aria-labelledby="trust-title">
+            <div className="panel-head">
+              <div>
+                <h2 className="panel-title" id="trust-title">
+                  Evidence-labelled trust
+                </h2>
+                <p className="panel-sub">Computed from verified records only</p>
+              </div>
+              <ShieldCheck size={15} color="var(--accent)" aria-hidden="true" />
+            </div>
+            <div className="panel-body">
+              <dl>
+                <div className="stat-line">
+                  <dt>Completed deliveries</dt>
+                  <dd>{delivery.delivered}</dd>
+                </div>
+                <div className="stat-line">
+                  <dt>Human-resolved complaints</dt>
+                  <dd>{resolvedComplaints.length}</dd>
+                </div>
+                <div className="stat-line">
+                  <dt>Excluded until resolved</dt>
+                  <dd>{excludedComplaints.length}</dd>
+                </div>
+              </dl>
+              <div className="notice info" style={{ marginTop: 14 }}>
+                <AlertCircle />
+                <span>
+                  Only verified deliveries and human-resolved complaints inform reliability. Open,
+                  appealed or withdrawn threads never count against anyone.
+                </span>
+              </div>
+            </div>
+          </section>
+
+          {role === "admin" && (
+            <div className="notice">
+              <ShieldCheck />
+              <span>
+                <strong>Suggestion — not evidence.</strong> AI triage classifies the report and flags
+                missing information, but it never assigns blame, imposes a penalty or closes a
+                thread.
+              </span>
+            </div>
+          )}
+
+          {!isFinance && resolvedComplaints.length > 0 && (
+            <section className="panel" aria-labelledby="cases-summary-title">
+              <div className="panel-head">
+                <div>
+                  <h2 className="panel-title" id="cases-summary-title">
+                    Resolution attribution
+                  </h2>
+                  <p className="panel-sub">Recorded by a human reviewer only</p>
+                </div>
+              </div>
+              <div className="panel-body">
+                {resolvedComplaints.slice(0, 3).map((item) => (
+                  <div className="stat-line" key={item.id}>
+                    <dt>
+                      {item.subject}
+                      <span className="cell-sub">
+                        {item.orderId} ·{" "}
+                        {item.complaintCategory
+                          ? complaintCategoryLabel(item.complaintCategory)
+                          : "Unclassified"}
+                      </span>
+                    </dt>
+                    <dd>
+                      {item.responsibility ? (
+                        <span className="pill accent">
+                          {responsibilityLabel(item.responsibility)}
+                        </span>
+                      ) : (
+                        <span className="pill neutral">No responsibility</span>
+                      )}
+                    </dd>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
         </div>
       </div>
-
-      <div className="grid-2" style={{ marginTop: 20 }}>
-        <RecentOrders orders={orders} onNavigate={onNavigate} />
-        <TrustSnapshot deliveredCount={deliveredCount} cases={cases} />
-      </div>
-
-      {role === "admin" && (
-        <div className="notice" style={{ marginTop: 20 }}>
-          <ShieldCheck />
-          Human decisions are versioned and stored with reviewer notes. The classifier can group a case, but it never writes attribution or changes a ledger.
-        </div>
-      )}
     </>
-  );
-}
-
-function RecentOrders({
-  orders,
-  onNavigate
-}: {
-  orders: Order[];
-  onNavigate: (view: View) => void;
-}) {
-  return (
-    <div className="card">
-      <div className="card-header">
-        <div>
-          <h3>Recent order activity</h3>
-          <p>Immutable order snapshots and current parcel projections</p>
-        </div>
-        <button className="btn btn-secondary" onClick={() => onNavigate("orders")} type="button">
-          View all
-        </button>
-      </div>
-      <div className="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Order</th>
-              <th>Buyer</th>
-              <th>Amount</th>
-              <th>State</th>
-              <th>Updated</th>
-            </tr>
-          </thead>
-          <tbody>
-            {orders.slice(0, 5).map((order) => (
-              <tr key={order.id}>
-                <td>
-                  <span className="order-number">{order.id}</span>
-                  <div className="muted">{order.item}</div>
-                </td>
-                <td>
-                  {order.buyer}
-                  <div className="muted">{order.phone}</div>
-                </td>
-                <td className="nowrap">{currency(order.total)}</td>
-                <td>
-                  <span className={`badge ${statusClass(order.state)}`}>
-                    {order.state.replaceAll("_", " ")}
-                  </span>
-                </td>
-                <td className="muted">{order.updated}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-    </div>
-  );
-}
-
-function TrustSnapshot({
-  deliveredCount,
-  cases
-}: {
-  deliveredCount: number;
-  cases: Case[];
-}) {
-  const attributed = cases.filter((item) => item.category !== "UNKNOWN").length;
-  const unresolved = cases.filter((item) => item.category === "UNKNOWN").length;
-
-  return (
-    <div className="card">
-      <div className="card-header">
-        <div>
-          <h3>Evidence-labelled trust</h3>
-          <p>Store-scoped, never a global score</p>
-        </div>
-        <ShieldCheck color="#3559e8" />
-      </div>
-      <div className="card-body">
-        <div className="stat-line">
-          <span>Completed deliveries</span>
-          <strong>{deliveredCount}</strong>
-        </div>
-        <div className="stat-line">
-          <span>Attributed incidents</span>
-          <strong>{attributed}</strong>
-        </div>
-        <div className="stat-line">
-          <span>Pending / unresolved</span>
-          <strong>{unresolved}</strong>
-        </div>
-        <div className="notice" style={{ marginTop: 16 }}>
-          <AlertCircle />
-          Summaries are shown only after eligible historical orders and exclude unverified remarks.
-        </div>
-      </div>
-    </div>
   );
 }

@@ -5,6 +5,7 @@ import type { DemoUser, Role } from "./domain";
 
 export const SESSION_COOKIE_NAME = "cod_session";
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7;
+const MIN_SECRET_LENGTH = 32;
 
 export type SessionUser = {
   userId: string;
@@ -14,8 +15,51 @@ export type SessionUser = {
   exp: number;
 };
 
+/**
+ * Demo identity switching is a local evaluation tool. It is enabled by default
+ * outside production and must be opted into explicitly in production via
+ * DEMO_MODE=true. When it is off, /api/auth/session refuses to mint tokens.
+ */
+export function isDemoMode(): boolean {
+  const flag = process.env.DEMO_MODE ?? process.env.NEXT_PUBLIC_DEMO_MODE;
+  if (flag === "false") return false;
+  if (flag === "true") return true;
+  return process.env.NODE_ENV !== "production";
+}
+
+let warnedAboutDevSecret = false;
+
 function getSessionSecret(): string {
-  return process.env.SESSION_SECRET || "cod-master-local-dev-secret-change-me";
+  const configured = process.env.SESSION_SECRET;
+  if (configured && configured.length >= MIN_SECRET_LENGTH) return configured;
+
+  if (process.env.NODE_ENV === "production") {
+    throw new Error(
+      `SESSION_SECRET must be configured with at least ${MIN_SECRET_LENGTH} characters in production.`
+    );
+  }
+
+  if (configured) {
+    if (!warnedAboutDevSecret) {
+      console.warn(
+        `[auth] SESSION_SECRET is shorter than ${MIN_SECRET_LENGTH} characters; using the development fallback.`
+      );
+      warnedAboutDevSecret = true;
+    }
+    return configured;
+  }
+
+  if (!warnedAboutDevSecret) {
+    console.warn(
+      "[auth] SESSION_SECRET is not set; deriving a development-only secret from DATABASE_URL. Set SESSION_SECRET before deploying."
+    );
+    warnedAboutDevSecret = true;
+  }
+
+  return crypto
+    .createHash("sha256")
+    .update(`cod-master-dev-secret:${process.env.DATABASE_URL ?? "no-database"}`)
+    .digest("hex");
 }
 
 function encodeBase64Url(input: string): string {
@@ -123,6 +167,7 @@ export function attachSessionCookie(response: NextResponse, user: DemoUser): Nex
     value: token,
     httpOnly: true,
     sameSite: "lax",
+    secure: process.env.NODE_ENV === "production",
     path: "/",
     maxAge: SESSION_TTL_SECONDS
   });
@@ -135,6 +180,7 @@ export function clearSessionCookie(response: NextResponse): NextResponse {
     value: "",
     httpOnly: true,
     sameSite: "lax",
+    secure: process.env.NODE_ENV === "production",
     path: "/",
     maxAge: 0
   });

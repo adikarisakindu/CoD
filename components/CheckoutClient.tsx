@@ -1,19 +1,19 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import Link from "next/link";
 import {
   AlertCircle,
   ArrowLeft,
+  ArrowUpRight,
+  Banknote,
   CheckCircle2,
   Loader2,
   LockKeyhole,
-  MapPin,
-  Phone,
   ShieldCheck,
   ShoppingBag
 } from "lucide-react";
-import { currency } from "@/lib/demo";
+import { money } from "@/lib/format";
 
 export interface CheckoutLinkProps {
   token: string;
@@ -31,6 +31,8 @@ interface ConfirmedOrder {
   phone: string;
   store: string;
   item: string;
+  quantity: number;
+  unitPrice: number;
   deliveryFee: number;
 }
 
@@ -65,34 +67,50 @@ export function CheckoutClient({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState("");
   const [confirmedOrder, setConfirmedOrder] = useState<ConfirmedOrder | null>(null);
+  // One retry key per checkout attempt. A lost response is replayed by the
+  // server instead of creating a second order.
+  const requestKeyRef = useRef<string | null>(null);
 
   if (!link || errorStatus) {
     return (
-      <main className="public-page">
-        <div className="public-nav">
-          <div className="brand" style={{ padding: 0 }}>
-            <div className="brand-mark">C</div>
-            <strong>COD Master</strong>
+      <main className="public-shell">
+        <nav className="public-nav" aria-label="Checkout">
+          <div className="brand">
+            <div className="brand-mark" aria-hidden="true">
+              C
+            </div>
+            <span className="brand-name">
+              COD <em>Master</em>
+            </span>
           </div>
-          <Link className="btn btn-secondary" href="/">
+          <Link className="btn btn-ghost btn-sm" href="/">
             <ArrowLeft />
-            Preview dashboard
+            <span>Preview dashboard</span>
           </Link>
-        </div>
-        <div className="checkout" style={{ maxWidth: 620, margin: "60px auto", textAlign: "center" }}>
-          <AlertCircle size={48} color="#c24148" />
-          <p className="eyebrow" style={{ marginTop: 18 }}>
-            {errorStatus?.code === 410 ? "Link expired or inactive" : "Link unavailable"}
-          </p>
-          <h1 style={{ margin: "0 0 10px" }}>
-            {errorStatus?.code === 410 ? "This checkout link has expired" : "Checkout link not found"}
-          </h1>
-          <p className="muted" style={{ lineHeight: 1.7 }}>
-            {errorStatus?.message || "Please request an updated checkout link from the merchant."}
-          </p>
-          <Link className="btn btn-primary" href="/buy/demo" style={{ marginTop: 14 }}>
-            Open active demo link
-          </Link>
+        </nav>
+        <div className="public-main">
+          <div className="not-found">
+            <div className="not-found-icon">
+              <AlertCircle size={21} aria-hidden="true" />
+            </div>
+            <p className="eyebrow" style={{ justifyContent: "center" }}>
+              {errorStatus?.code === 410 ? "Link expired or inactive" : "Link unavailable"}
+            </p>
+            <h1>
+              {errorStatus?.code === 410
+                ? "This checkout link has expired"
+                : "Checkout link not found"}
+            </h1>
+            <p>{errorStatus?.message || "Please request an updated checkout link from the merchant."}</p>
+            <div className="not-found-actions">
+              <Link className="btn btn-primary" href="/buy/demo">
+                Open active demo link
+              </Link>
+              <Link className="btn btn-secondary" href="/">
+                Preview dashboard
+              </Link>
+            </div>
+          </div>
         </div>
       </main>
     );
@@ -109,20 +127,28 @@ export function CheckoutClient({
       setError("Recipient name, mobile, street address, and city are required.");
       return;
     }
+    const digits = phone.replace(/\D/g, "");
+    if (digits.length < 7 || digits.length > 15) {
+      setError("Enter a valid mobile number (7 to 15 digits).");
+      return;
+    }
     setStep("otp");
   };
 
   const handleConfirmOrder = async () => {
     setError("");
 
-    if (!otp.trim()) {
-      setError("Please enter the 6-digit verification code.");
+    if (!/^\d{6}$/.test(otp.trim())) {
+      setError("Enter the 6-digit verification code.");
       return;
     }
 
-    if (otp.trim() !== "123456") {
-      setError("Invalid code. In demo mode, enter 123456.");
-      return;
+    if (!requestKeyRef.current) {
+      const suffix =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID()
+          : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      requestKeyRef.current = `checkout-${suffix}`;
     }
 
     setIsSubmitting(true);
@@ -130,18 +156,23 @@ export function CheckoutClient({
     try {
       const response = await fetch("/api/orders", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "Idempotency-Key": requestKeyRef.current
+        },
         body: JSON.stringify({
           token: link.token,
           quantity,
           buyerName: recipientName.trim(),
           buyerPhone: phone.trim(),
+          verificationCode: otp.trim(),
           address: {
             line1: addressLine1.trim(),
             city: city.trim(),
             district: district.trim()
           }
-        })
+        }),
+        signal: AbortSignal.timeout(20000)
       });
 
       const data = (await response.json()) as {
@@ -168,250 +199,342 @@ export function CheckoutClient({
     const firstName = confirmedOrder.buyer.split(" ")[0] || "Buyer";
 
     return (
-      <main className="public-page">
-        <div className="public-nav">
-          <strong>COD Master</strong>
-          <Link href="/">Back to preview</Link>
-        </div>
-        <div className="checkout" style={{ maxWidth: 620, margin: "70px auto", textAlign: "center" }}>
-          <CheckCircle2 size={54} color="#0e9f6e" />
-          <p className="eyebrow" style={{ marginTop: 22 }}>Order confirmed</p>
-          <h1 style={{ margin: 0 }}>Thanks, {firstName}</h1>
-          <p className="muted" style={{ lineHeight: 1.7 }}>
-            Your order <strong>{confirmedOrder.id}</strong> is confirmed in PostgreSQL! We saved the exact item, address, and LKR amount you approved.
-          </p>
-          <div className="order-total">
-            <div className="stat-line">
-              <span>{confirmedOrder.item} × {quantity}</span>
-              <strong>{currency(subtotalLkr)}</strong>
+      <main className="public-shell">
+        <nav className="public-nav" aria-label="Checkout">
+          <div className="brand">
+            <div className="brand-mark" aria-hidden="true">
+              C
             </div>
-            <div className="stat-line">
-              <span>Delivery fee</span>
-              <strong>{currency(confirmedOrder.deliveryFee)}</strong>
+            <span className="brand-name">
+              COD <em>Master</em>
+            </span>
+          </div>
+          <Link className="btn btn-ghost btn-sm" href="/">
+            <span>Back to preview</span>
+          </Link>
+        </nav>
+        <div className="public-main">
+          <div className="receipt">
+            <div className="receipt-head">
+              <div className="receipt-mark">
+                <CheckCircle2 aria-hidden="true" />
+              </div>
+              <p className="eyebrow">Order confirmed</p>
+              <h1>Thanks, {firstName}</h1>
+              <p>
+                Your order <strong>{confirmedOrder.id}</strong> is confirmed with{" "}
+                {confirmedOrder.store}. We saved the exact item, address and LKR amount you
+                approved.
+              </p>
             </div>
-            <div className="stat-line">
-              <span>Total COD</span>
-              <strong>{currency(confirmedOrder.total)}</strong>
+            <div className="receipt-body">
+              <div className="line">
+                <span>
+                  {confirmedOrder.item} × {confirmedOrder.quantity}
+                </span>
+                <strong>{money(confirmedOrder.unitPrice * confirmedOrder.quantity)}</strong>
+              </div>
+              <div className="line">
+                <span>Delivery fee</span>
+                <strong>{money(confirmedOrder.deliveryFee)}</strong>
+              </div>
+            </div>
+            <div className="total">
+              <span>Total payable on delivery</span>
+              <strong>{money(confirmedOrder.total)}</strong>
+            </div>
+            <div className="receipt-foot">
+              <Link className="btn btn-primary btn-block" href="/">
+                Open dashboard to see this order
+                <ArrowUpRight />
+              </Link>
             </div>
           </div>
-          <Link className="btn btn-primary" href="/" style={{ marginTop: 10 }}>
-            Open dashboard to see this order
-          </Link>
         </div>
       </main>
     );
   }
 
   return (
-    <main className="public-page">
-      <div className="public-nav">
-        <div className="brand" style={{ padding: 0 }}>
-          <div className="brand-mark">C</div>
-          <strong>COD Master</strong>
+    <main className="public-shell">
+      <nav className="public-nav" aria-label="Checkout">
+        <div className="brand">
+          <div className="brand-mark" aria-hidden="true">
+            C
+          </div>
+          <span className="brand-name">
+            COD <em>Master</em>
+          </span>
         </div>
-        <Link className="btn btn-secondary" href="/">
+        <Link className="btn btn-ghost btn-sm" href="/">
           <ArrowLeft />
-          Preview dashboard
+          <span>Preview dashboard</span>
         </Link>
-      </div>
+      </nav>
 
-      <div className="store-hero">
-        <p className="eyebrow" style={{ color: "#bfcaff" }}>Verified store link · {link.token}</p>
-        <h1>{link.storeName}</h1>
-        <p>Thoughtful everyday products, confirmed clearly and delivered with a traceable COD timeline.</p>
-        <span className="badge" style={{ background: "rgba(255,255,255,.15)", color: "white" }}>
-          <ShieldCheck size={12} /> Verified seller profile
-        </span>
-      </div>
-
-      {step === "details" ? (
-        <div className="checkout">
-          <h2>Confirm your order</h2>
-
-          {error && (
-            <div className="notice" style={{ background: "#fdf2f2", borderColor: "#f8b4b4", color: "#9b1c1c", marginBottom: 14 }}>
-              <AlertCircle size={16} />
-              <span>{error}</span>
-            </div>
-          )}
-
-          <div className="product-card">
-            <div className="product-art">
-              <ShoppingBag />
-            </div>
-            <div style={{ flex: 1 }}>
-              <h3>{link.productName}</h3>
-              <p>{link.productDescription}</p>
-              <strong>{currency(unitLkr)}</strong>
-            </div>
-            <div className="field" style={{ width: 92 }}>
-              <label htmlFor="checkout-qty">Qty</label>
-              <select
-                id="checkout-qty"
-                className="select"
-                value={quantity}
-                onChange={(e) => setQuantity(Number(e.target.value))}
-              >
-                {[1, 2, 3, 4, 5].map((q) => (
-                  <option key={q} value={q}>
-                    {q}
-                  </option>
-                ))}
-              </select>
-            </div>
+      <div className="public-main">
+        <header className="store-band">
+          <div>
+            <p className="eyebrow">Verified store link</p>
+            <h1>{link.storeName}</h1>
+            <p>
+              Thoughtful everyday products, confirmed clearly and delivered with a traceable COD
+              timeline.
+            </p>
           </div>
-
-          <div className="order-total">
-            <div className="stat-line">
-              <span>Item subtotal</span>
-              <strong>{currency(subtotalLkr)}</strong>
-            </div>
-            <div className="stat-line">
-              <span>Delivery · {district}</span>
-              <strong>{currency(deliveryLkr)}</strong>
-            </div>
-            <div className="stat-line">
-              <span>Total payable by COD</span>
-              <strong>{currency(totalLkr)}</strong>
-            </div>
+          <div className="store-band-meta">
+            <span className="verified">
+              <ShieldCheck aria-hidden="true" />
+              Verified seller profile
+            </span>
+            <span className="token-line">/buy/{link.token}</span>
           </div>
+        </header>
 
-          <div className="form-grid">
-            <div className="field">
-              <label htmlFor="checkout-recipient">Recipient name</label>
-              <input
-                id="checkout-recipient"
-                name="recipientName"
-                value={recipientName}
-                onChange={(e) => setRecipientName(e.target.value)}
-                placeholder="Full name"
-              />
-            </div>
-            <div className="field">
-              <label htmlFor="checkout-phone">Verified mobile</label>
-              <div style={{ position: "relative" }}>
-                <Phone size={15} style={{ left: 11, position: "absolute", top: 11 }} />
-                <input
-                  id="checkout-phone"
-                  name="phone"
-                  style={{ paddingLeft: 34 }}
-                  value={phone}
-                  onChange={(e) => setPhone(e.target.value)}
-                  placeholder="+94 7X XXX XXXX"
-                />
+        <div className="checkout-grid">
+          <div className="checkout-main">
+            <section className="checkout-panel" aria-labelledby="product-title">
+              <div className="checkout-panel-head">
+                <h2 id="product-title">Item</h2>
+                <span>List price · set by the store</span>
               </div>
-            </div>
-            <div className="field full">
-              <label htmlFor="checkout-line1">Street address (line 1)</label>
-              <div style={{ position: "relative" }}>
-                <MapPin size={15} style={{ left: 11, position: "absolute", top: 11 }} />
-                <input
-                  id="checkout-line1"
-                  name="addressLine1"
-                  style={{ paddingLeft: 34 }}
-                  value={addressLine1}
-                  onChange={(e) => setAddressLine1(e.target.value)}
-                  placeholder="House number and street"
-                />
+              <div className="checkout-panel-body">
+                <div className="product-row">
+                  <div className="product-art" aria-hidden="true">
+                    <ShoppingBag />
+                  </div>
+                  <div className="product-copy">
+                    <h3>{link.productName}</h3>
+                    <p>{link.productDescription}</p>
+                    <strong>{money(unitLkr)}</strong>
+                  </div>
+                  <div className="field qty-field">
+                    <label htmlFor="checkout-qty">Qty</label>
+                    <select
+                      id="checkout-qty"
+                      value={quantity}
+                      onChange={(event) => setQuantity(Number(event.target.value))}
+                    >
+                      {[1, 2, 3, 4, 5].map((q) => (
+                        <option key={q} value={q}>
+                          {q}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
               </div>
-            </div>
-            <div className="field">
-              <label htmlFor="checkout-city">City</label>
-              <input
-                id="checkout-city"
-                name="city"
-                value={city}
-                onChange={(e) => setCity(e.target.value)}
-                placeholder="e.g. Colombo 05"
-              />
-            </div>
-            <div className="field">
-              <label htmlFor="checkout-district">District</label>
-              <select
-                id="checkout-district"
-                name="district"
-                value={district}
-                onChange={(e) => setDistrict(e.target.value)}
-              >
-                {DISTRICTS.map((d) => (
-                  <option key={d} value={d}>
-                    {d}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
+            </section>
 
-          <div className="notice" style={{ marginTop: 18 }}>
-            <LockKeyhole />
-            You will confirm this exact item, address and LKR amount with a one-time phone verification. Your saved addresses are not changed.
-          </div>
+            {step === "details" ? (
+              <section className="checkout-panel" aria-labelledby="delivery-title">
+                <div className="checkout-panel-head">
+                  <div className="step-head" style={{ marginBottom: 0 }}>
+                    <span className="step-index" aria-hidden="true">
+                      1
+                    </span>
+                    <h2 id="delivery-title">Delivery details</h2>
+                  </div>
+                  <span>Used for this order only</span>
+                </div>
+                <div className="checkout-panel-body">
+                  {error && (
+                    <div className="notice danger" style={{ marginBottom: 14 }} role="alert">
+                      <AlertCircle />
+                      <span>{error}</span>
+                    </div>
+                  )}
 
-          <button
-            className="btn btn-primary"
-            style={{ marginTop: 20, width: "100%" }}
-            onClick={handleProceedToOtp}
-          >
-            Continue to phone verification
-          </button>
-        </div>
-      ) : (
-        <div className="checkout" style={{ maxWidth: 590, margin: "20px auto" }}>
-          <p className="eyebrow">One-time verification</p>
-          <h2>Check your phone</h2>
-          <p className="muted">
-            Demo mode: enter the evaluator code <strong>123456</strong>. In a hosted environment this is supplied by the approved SMS provider.
-          </p>
+                  <div className="form-grid">
+                    <div className="field">
+                      <label htmlFor="checkout-recipient">Recipient name</label>
+                      <input
+                        id="checkout-recipient"
+                        name="recipientName"
+                        value={recipientName}
+                        onChange={(event) => setRecipientName(event.target.value)}
+                        placeholder="Full name"
+                      />
+                    </div>
+                    <div className="field">
+                      <label htmlFor="checkout-phone">Verified mobile</label>
+                      <input
+                        id="checkout-phone"
+                        name="phone"
+                        inputMode="tel"
+                        value={phone}
+                        onChange={(event) => setPhone(event.target.value)}
+                        placeholder="+94 7X XXX XXXX"
+                      />
+                    </div>
+                    <div className="field full">
+                      <label htmlFor="checkout-line1">Street address (line 1)</label>
+                      <input
+                        id="checkout-line1"
+                        name="addressLine1"
+                        value={addressLine1}
+                        onChange={(event) => setAddressLine1(event.target.value)}
+                        placeholder="House number and street"
+                      />
+                    </div>
+                    <div className="field">
+                      <label htmlFor="checkout-city">City</label>
+                      <input
+                        id="checkout-city"
+                        name="city"
+                        value={city}
+                        onChange={(event) => setCity(event.target.value)}
+                        placeholder="e.g. Colombo 05"
+                      />
+                    </div>
+                    <div className="field">
+                      <label htmlFor="checkout-district">District</label>
+                      <select
+                        id="checkout-district"
+                        name="district"
+                        value={district}
+                        onChange={(event) => setDistrict(event.target.value)}
+                      >
+                        {DISTRICTS.map((d) => (
+                          <option key={d} value={d}>
+                            {d}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
 
-          {error && (
-            <div className="notice" style={{ background: "#fdf2f2", borderColor: "#f8b4b4", color: "#9b1c1c", marginBottom: 14 }}>
-              <AlertCircle size={16} />
-              <span>{error}</span>
-            </div>
-          )}
+                  <div className="notice" style={{ marginTop: 16 }}>
+                    <LockKeyhole />
+                    <span>
+                      You will confirm this exact item, address and LKR amount with a one-time phone
+                      verification. Your saved addresses are not changed.
+                    </span>
+                  </div>
 
-          <div className="field">
-            <label htmlFor="checkout-otp">6-digit code</label>
-            <input
-              id="checkout-otp"
-              name="otp"
-              inputMode="numeric"
-              placeholder="123456"
-              value={otp}
-              onChange={(e) => setOtp(e.target.value)}
-              autoFocus
-            />
-          </div>
-
-          <button
-            className="btn btn-primary"
-            style={{ marginTop: 18, width: "100%" }}
-            onClick={handleConfirmOrder}
-            disabled={isSubmitting}
-          >
-            {isSubmitting ? (
-              <>
-                <Loader2 size={16} className="spin" style={{ marginRight: 8 }} />
-                Saving order to PostgreSQL...
-              </>
+                  <button
+                    className="btn btn-primary btn-block"
+                    style={{ marginTop: 16 }}
+                    onClick={handleProceedToOtp}
+                    type="button"
+                  >
+                    Continue to phone verification
+                  </button>
+                </div>
+              </section>
             ) : (
-              "Confirm order"
-            )}
-          </button>
+              <section className="checkout-panel" aria-labelledby="otp-title">
+                <div className="checkout-panel-head">
+                  <div className="step-head" style={{ marginBottom: 0 }}>
+                    <span className="step-index" aria-hidden="true">
+                      2
+                    </span>
+                    <h2 id="otp-title">Phone verification</h2>
+                  </div>
+                  <span>{phone}</span>
+                </div>
+                <div className="checkout-panel-body">
+                  <p className="muted" style={{ fontSize: 12, lineHeight: 1.65 }}>
+                    Enter the 6-digit code sent to {phone}. The demo evaluator code is{" "}
+                    <strong>123456</strong>.
+                  </p>
 
-          <button
-            className="btn btn-secondary"
-            style={{ marginTop: 9, width: "100%" }}
-            onClick={() => {
-              setError("");
-              setStep("details");
-            }}
-            disabled={isSubmitting}
-          >
-            Back to order details
-          </button>
+                  {error && (
+                    <div className="notice danger" style={{ marginTop: 14 }} role="alert">
+                      <AlertCircle />
+                      <span>{error}</span>
+                    </div>
+                  )}
+
+                  <div className="field" style={{ marginTop: 16 }}>
+                    <label htmlFor="checkout-otp">6-digit code</label>
+                    <input
+                      id="checkout-otp"
+                      name="otp"
+                      className="code-input"
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
+                      maxLength={6}
+                      placeholder="••••••"
+                      value={otp}
+                      onChange={(event) => setOtp(event.target.value)}
+                      autoFocus
+                    />
+                  </div>
+
+                  <button
+                    className="btn btn-primary btn-block"
+                    style={{ marginTop: 16 }}
+                    onClick={() => void handleConfirmOrder()}
+                    disabled={isSubmitting}
+                    type="button"
+                  >
+                    {isSubmitting ? (
+                      <>
+                        <Loader2 size={15} className="spin" />
+                        Confirming your order…
+                      </>
+                    ) : (
+                      "Confirm order"
+                    )}
+                  </button>
+
+                  <button
+                    className="btn btn-secondary btn-block"
+                    style={{ marginTop: 8 }}
+                    onClick={() => {
+                      setError("");
+                      setStep("details");
+                    }}
+                    disabled={isSubmitting}
+                    type="button"
+                  >
+                    Back to order details
+                  </button>
+                  <p className="demo-note" style={{ marginTop: 14 }}>
+                    <LockKeyhole />
+                    In a hosted environment the code is supplied by the approved SMS provider. No
+                    message is sent in demo mode.
+                  </p>
+                </div>
+              </section>
+            )}
+          </div>
+
+          <aside className="summary" aria-labelledby="summary-title">
+            <div className="summary-head">
+              <h2 id="summary-title">Order summary</h2>
+            </div>
+            <div className="summary-lines">
+              <div className="line">
+                <span>
+                  {link.productName} × {quantity}
+                </span>
+                <strong>{money(subtotalLkr)}</strong>
+              </div>
+              <div className="line">
+                <span>Delivery · {district}</span>
+                <strong>{money(deliveryLkr)}</strong>
+              </div>
+              <div className="line">
+                <span>Payment</span>
+                <strong>Cash on delivery</strong>
+              </div>
+            </div>
+            <div className="total">
+              <span>Total payable</span>
+              <strong>{money(totalLkr)}</strong>
+            </div>
+            <p className="pay-note">
+              <Banknote aria-hidden="true" />
+              <span>
+                Pay the courier on delivery. The amount is fixed when you confirm and cannot change
+                afterwards.
+              </span>
+            </p>
+          </aside>
         </div>
-      )}
+      </div>
     </main>
   );
 }

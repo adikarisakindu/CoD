@@ -1,16 +1,25 @@
-import { NextResponse } from "next/server";
+import crypto from "crypto";
+import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/lib/db";
-import { requireSession } from "@/lib/auth";
+import { isDemoMode, requireSession } from "@/lib/auth";
 import {
   calculateOrderTotalsMinor,
+  canPerformOrderAction,
   resolveOrderTransition,
   validateCreateOrderPayload,
+  validateIdempotencyKey,
+  validateVerificationCode,
   type OrderState
 } from "@/lib/domain";
 
 export const dynamic = "force-dynamic";
 
 const DEFAULT_DELIVERY_FEE_MINOR = 25000;
+/** Window used to catch a repeated submission that did not send a retry key. */
+const DUPLICATE_WINDOW_SECONDS = 120;
+/** Cookies/flags that mark automated runs, honoured only while demo mode is on. */
+const TEST_COOKIE_NAME = "cod_test";
+const TEST_HEADER_NAME = "x-test-run";
 
 function formatRelativeTime(dateInput: Date | string): string {
   const date = typeof dateInput === "string" ? new Date(dateInput) : dateInput;
@@ -25,9 +34,30 @@ function formatRelativeTime(dateInput: Date | string): string {
   return `${diffDays} days ago`;
 }
 
+function safeEqual(left: string, right: string): boolean {
+  const leftBuf = Buffer.from(left);
+  const rightBuf = Buffer.from(right);
+  if (leftBuf.length !== rightBuf.length) return false;
+  return crypto.timingSafeEqual(leftBuf, rightBuf);
+}
+
+/** Phone verification is enforced on the server, not only in the browser. */
+function verificationCodeFor(): string {
+  return process.env.DEMO_OTP || "123456";
+}
+
+function isTestRequest(request: NextRequest): boolean {
+  if (!isDemoMode()) return false;
+  return (
+    request.headers.get(TEST_HEADER_NAME) === "1" ||
+    request.cookies.get(TEST_COOKIE_NAME)?.value === "1"
+  );
+}
+
 /**
  * GET /api/orders
  * Fetches orders from PostgreSQL scoped to the authenticated session role.
+ * Rows created by automated test runs are never returned to an operator view.
  */
 export async function GET() {
   const auth = await requireSession(["merchant", "finance", "buyer", "admin"]);
@@ -35,10 +65,11 @@ export async function GET() {
 
   try {
     const params: string[] = [];
-    let whereClause = "";
+    let whereClause = "WHERE NOT o.is_test";
     if (auth.user.role === "buyer") {
-      params.push(auth.user.name);
-      whereClause = "WHERE LOWER(u.display_name) = LOWER($1)";
+      // Identity is bound to users.external_ref, never to a mutable display name.
+      params.push(auth.user.userId);
+      whereClause = "WHERE NOT o.is_test AND u.external_ref = $1";
     }
 
     const ordersQuery = await db.query(
@@ -145,30 +176,72 @@ export async function GET() {
   }
 }
 
+type CreateOrderResponseBody = {
+  ok: true;
+  order: {
+    id: string;
+    dbId: string;
+    state: OrderState;
+    version: number;
+    total: number;
+    currency: string;
+    buyer: string;
+    phone: string;
+    store: string;
+    item: string;
+    quantity: number;
+    unitPrice: number;
+    deliveryFee: number;
+    isTest: boolean;
+  };
+};
+
 /**
  * POST /api/orders
- * Creates a real order in PostgreSQL using server-resolved pricing and a sequence reference.
+ * Creates a real order in PostgreSQL using server-resolved pricing.
+ *
+ * Duplicate protection: the client sends an Idempotency-Key (also accepted as
+ * `clientRequestId`). A transaction-scoped advisory lock plus a durable
+ * `order_requests` row guarantee that a retry replays the original order
+ * instead of creating a second one. Requests without a key are still checked
+ * against a short window of identical submissions.
  */
-export async function POST(request: Request) {
+export async function POST(request: NextRequest) {
   let rawBody: unknown;
   try {
     rawBody = await request.json();
   } catch {
-    return NextResponse.json(
-      { ok: false, error: "Invalid JSON payload." },
-      { status: 400 }
-    );
+    return NextResponse.json({ ok: false, error: "Invalid JSON payload." }, { status: 400 });
   }
 
   const validation = validateCreateOrderPayload(rawBody);
   if (!validation.ok) {
+    return NextResponse.json({ ok: false, error: validation.error }, { status: 400 });
+  }
+  const input = validation.data;
+
+  const codeValidation = validateVerificationCode(
+    (rawBody as { verificationCode?: unknown }).verificationCode
+  );
+  if (!codeValidation.ok) {
+    return NextResponse.json({ ok: false, error: codeValidation.error }, { status: 422 });
+  }
+  if (!safeEqual(codeValidation.code, verificationCodeFor())) {
     return NextResponse.json(
-      { ok: false, error: validation.error },
-      { status: 400 }
+      { ok: false, error: "That verification code is not valid for this checkout." },
+      { status: 422 }
     );
   }
 
-  const input = validation.data;
+  const keyValidation = validateIdempotencyKey(
+    request.headers.get("idempotency-key") ?? input.clientRequestId
+  );
+  if (!keyValidation.ok) {
+    return NextResponse.json({ ok: false, error: keyValidation.error }, { status: 400 });
+  }
+  const idempotencyKey = keyValidation.key;
+  const isTest = isTestRequest(request);
+
   const client = await db.connect();
   let inTransaction = false;
 
@@ -176,9 +249,26 @@ export async function POST(request: Request) {
     await client.query("BEGIN");
     inTransaction = true;
 
+    if (idempotencyKey) {
+      // Serialize retries of the same key, then replay the stored response.
+      await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [idempotencyKey]);
+      const replay = await client.query<{ response: CreateOrderResponseBody }>(
+        "SELECT response FROM order_requests WHERE idempotency_key = $1 LIMIT 1",
+        [idempotencyKey]
+      );
+      if (replay.rows.length > 0) {
+        await client.query("ROLLBACK");
+        inTransaction = false;
+        return NextResponse.json(replay.rows[0].response, {
+          status: 200,
+          headers: { "Cache-Control": "no-store", "Idempotency-Replayed": "true" }
+        });
+      }
+    }
+
     let storeId: string;
     let storeName: string;
-    let resolvedLines: Array<{ itemName: string; quantity: number; unitPriceMinor: number }> = [];
+    const resolvedLines: Array<{ itemName: string; quantity: number; unitPriceMinor: number }> = [];
     let deliveryFeeMinor = DEFAULT_DELIVERY_FEE_MINOR;
 
     if (input.token) {
@@ -234,13 +324,11 @@ export async function POST(request: Request) {
       storeId = link.store_id;
       storeName = link.store_name;
       deliveryFeeMinor = Number(link.delivery_fee_minor);
-      resolvedLines = [
-        {
-          itemName: link.product_name,
-          quantity: input.quantity ?? 1,
-          unitPriceMinor: Number(link.unit_price_minor)
-        }
-      ];
+      resolvedLines.push({
+        itemName: link.product_name,
+        quantity: input.quantity ?? 1,
+        unitPriceMinor: Number(link.unit_price_minor)
+      });
     } else {
       const storeRes = await client.query<{ id: string; name: string }>(
         "SELECT id, name FROM stores WHERE slug = $1 LIMIT 1",
@@ -289,18 +377,50 @@ export async function POST(request: Request) {
 
     const totals = calculateOrderTotalsMinor(resolvedLines, deliveryFeeMinor);
 
-    let buyerId: string;
+    if (!idempotencyKey) {
+      // No retry key: refuse to create a second identical order moments later.
+      const duplicateRes = await client.query<{ display_reference: string }>(
+        `
+          SELECT o.display_reference
+          FROM orders o
+          JOIN users u ON u.id = o.buyer_id
+          WHERE o.store_id = $1
+            AND u.phone = $2
+            AND o.total_minor = $3
+            AND o.is_test = $5
+            AND o.created_at > NOW() - ($4 || ' seconds')::interval
+          ORDER BY o.created_at DESC
+          LIMIT 1
+        `,
+        [storeId, input.buyerPhone, totals.totalMinor, String(DUPLICATE_WINDOW_SECONDS), isTest]
+      );
+
+      if (duplicateRes.rows.length > 0) {
+        await client.query("ROLLBACK");
+        inTransaction = false;
+        return NextResponse.json(
+          {
+            ok: false,
+            error: `Order ${duplicateRes.rows[0].display_reference} was created moments ago for this phone. Retry with an Idempotency-Key if this is a separate order.`,
+            existingOrder: duplicateRes.rows[0].display_reference
+          },
+          { status: 409 }
+        );
+      }
+    }
+
     const existingUser = await client.query<{ id: string }>(
       "SELECT id FROM users WHERE phone = $1 LIMIT 1",
       [input.buyerPhone]
     );
 
+    let buyerId: string;
     if (existingUser.rows.length > 0) {
       buyerId = existingUser.rows[0].id;
     } else {
       const newUser = await client.query<{ id: string }>(
-        "INSERT INTO users (display_name, phone) VALUES ($1, $2) RETURNING id",
-        [input.buyerName, input.buyerPhone]
+        "INSERT INTO users (display_name, phone, is_test) VALUES ($1, $2, $3) RETURNING id",
+        [input.buyerName, input.buyerPhone, isTest]
       );
       buyerId = newUser.rows[0].id;
     }
@@ -324,12 +444,13 @@ export async function POST(request: Request) {
           currency,
           total_minor,
           state,
-          confirmed_at
+          confirmed_at,
+          is_test
         )
-        VALUES ($1, $2, $3, 'LKR', $4, 'CONFIRMED', NOW())
+        VALUES ($1, $2, $3, 'LKR', $4, 'CONFIRMED', NOW(), $5)
         RETURNING id, display_reference, state, version;
       `,
-      [displayReference, storeId, buyerId, totals.totalMinor]
+      [displayReference, storeId, buyerId, totals.totalMinor, isTest]
     );
 
     const orderId = orderRes.rows[0].id;
@@ -372,36 +493,49 @@ export async function POST(request: Request) {
       ]
     );
 
+    const responseBody: CreateOrderResponseBody = {
+      ok: true,
+      order: {
+        id: orderRes.rows[0].display_reference,
+        dbId: orderId,
+        state: orderRes.rows[0].state,
+        version: orderRes.rows[0].version,
+        total: Number(totals.totalMinor) / 100,
+        currency: "LKR",
+        buyer: input.buyerName,
+        phone: input.buyerPhone,
+        store: storeName,
+        item: resolvedLines[0].itemName,
+        quantity: resolvedLines[0].quantity,
+        unitPrice: resolvedLines[0].unitPriceMinor / 100,
+        deliveryFee: deliveryFeeMinor / 100,
+        isTest
+      }
+    };
+
+    if (idempotencyKey) {
+      await client.query(
+        "INSERT INTO order_requests (idempotency_key, order_id, response) VALUES ($1, $2, $3)",
+        [idempotencyKey, orderId, JSON.stringify(responseBody)]
+      );
+    }
+
     await client.query("COMMIT");
     inTransaction = false;
 
-    return NextResponse.json(
-      {
-        ok: true,
-        order: {
-          id: orderRes.rows[0].display_reference,
-          dbId: orderId,
-          state: orderRes.rows[0].state,
-          version: orderRes.rows[0].version,
-          total: totals.totalLkr,
-          currency: "LKR",
-          buyer: input.buyerName,
-          phone: input.buyerPhone,
-          store: storeName,
-          item: resolvedLines[0].itemName,
-          deliveryFee: deliveryFeeMinor / 100
-        }
-      },
-      { status: 201 }
-    );
+    return NextResponse.json(responseBody, {
+      status: 201,
+      headers: { "Cache-Control": "no-store" }
+    });
   } catch (error) {
     if (inTransaction) {
       await client.query("ROLLBACK").catch(() => undefined);
     }
     console.error("Order creation failed in transaction:", error);
-    const errorMessage =
-      error instanceof Error ? error.message : "Failed to persist order to PostgreSQL.";
-    return NextResponse.json({ ok: false, error: errorMessage }, { status: 500 });
+    return NextResponse.json(
+      { ok: false, error: "The order could not be saved. Please try again." },
+      { status: 500 }
+    );
   } finally {
     client.release();
   }
@@ -409,7 +543,7 @@ export async function POST(request: Request) {
 
 /**
  * PATCH /api/orders
- * Enforces role permissions, valid state transitions, and optimistic locking.
+ * Enforces role permissions, valid state transitions and optimistic locking.
  */
 export async function PATCH(request: Request) {
   const auth = await requireSession(["merchant", "buyer"]);
@@ -431,9 +565,22 @@ export async function PATCH(request: Request) {
     return NextResponse.json({ ok: false, error: "Missing action or order id." }, { status: 400 });
   }
 
-  if (action === "approve" && auth.user.role !== "merchant") {
+  if (body.version !== undefined && expectedVersion === null) {
     return NextResponse.json(
-      { ok: false, error: "Only a merchant owner can approve confirmed orders." },
+      { ok: false, error: "Version must be an integer." },
+      { status: 400 }
+    );
+  }
+
+  if (!canPerformOrderAction(auth.user.role, action)) {
+    return NextResponse.json(
+      {
+        ok: false,
+        error:
+          auth.user.role === "buyer" && action === "approve"
+            ? "Only a merchant owner can approve confirmed orders."
+            : `Role '${auth.user.role}' is not permitted to perform '${action}'.`
+      },
       { status: 403 }
     );
   }
@@ -443,10 +590,10 @@ export async function PATCH(request: Request) {
       id: string;
       state: OrderState;
       version: number;
-      buyer_name: string;
+      buyer_external_ref: string | null;
     }>(
       `
-        SELECT o.id, o.state, o.version, u.display_name AS buyer_name
+        SELECT o.id, o.state, o.version, u.external_ref AS buyer_external_ref
         FROM orders o
         JOIN users u ON u.id = o.buyer_id
         WHERE o.display_reference = $1
@@ -460,10 +607,7 @@ export async function PATCH(request: Request) {
     }
 
     const current = currentRes.rows[0];
-    if (
-      auth.user.role === "buyer" &&
-      current.buyer_name.toLowerCase() !== auth.user.name.toLowerCase()
-    ) {
+    if (auth.user.role === "buyer" && current.buyer_external_ref !== auth.user.userId) {
       return NextResponse.json(
         { ok: false, error: "Buyers can only update their own orders." },
         { status: 403 }
@@ -499,11 +643,14 @@ export async function PATCH(request: Request) {
       );
     }
 
-    return NextResponse.json({
-      ok: true,
-      state: updateRes.rows[0].state,
-      version: updateRes.rows[0].version
-    });
+    return NextResponse.json(
+      {
+        ok: true,
+        state: updateRes.rows[0].state,
+        version: updateRes.rows[0].version
+      },
+      { headers: { "Cache-Control": "no-store" } }
+    );
   } catch (error) {
     console.error("Failed to update order state in PostgreSQL:", error);
     return NextResponse.json({ ok: false, error: "Database update failed." }, { status: 500 });

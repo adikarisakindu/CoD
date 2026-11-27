@@ -1,7 +1,13 @@
 import { NextResponse } from "next/server";
 import { db } from "@/lib/db";
 import { requireSession } from "@/lib/auth";
-import { ALLOWED_CASE_CATEGORIES, type CaseCategory, type CaseState } from "@/lib/domain";
+import { triageCase } from "@/lib/triage";
+import {
+  ALLOWED_CASE_CATEGORIES,
+  FIELD_LIMITS,
+  type CaseCategory,
+  type CaseState
+} from "@/lib/domain";
 
 export const dynamic = "force-dynamic";
 
@@ -18,8 +24,6 @@ export async function GET() {
       state: CaseState;
       category: CaseCategory;
       remark: string;
-      ai_prediction: string | null;
-      ai_confidence: string | null;
       evidence_count: number;
       reviewer_note: string | null;
       decided_at: string | null;
@@ -33,8 +37,6 @@ export async function GET() {
         c.state,
         c.category,
         c.remark,
-        c.ai_prediction,
-        c.ai_confidence,
         c.evidence_count,
         c.reviewer_note,
         c.decided_at,
@@ -42,24 +44,39 @@ export async function GET() {
       FROM cases c
       JOIN orders o ON o.id = c.order_id
       JOIN users u ON u.id = o.buyer_id
+      WHERE NOT o.is_test
       ORDER BY c.created_at DESC;
     `);
 
-    const cases = res.rows.map((row) => ({
-      id: row.display_reference,
-      orderId: row.order_ref,
-      buyer: row.buyer_name,
-      subject: row.subject,
-      state: row.state,
-      category: row.category,
-      remark: row.remark,
-      prediction: row.ai_prediction,
-      confidence: row.ai_confidence !== null ? Number(row.ai_confidence) : null,
-      evidence: row.evidence_count,
-      reviewerNote: row.reviewer_note,
-      decidedAt: row.decided_at,
-      version: Number(row.version)
-    }));
+    const cases = res.rows.map((row) => {
+      // Triage is derived from the case text on every read. Nothing stored in
+      // ai_prediction/ai_confidence is trusted or returned.
+      const triage = triageCase({
+        subject: row.subject,
+        remark: row.remark,
+        evidenceCount: row.evidence_count
+      });
+
+      return {
+        id: row.display_reference,
+        orderId: row.order_ref,
+        buyer: row.buyer_name,
+        subject: row.subject,
+        state: row.state,
+        category: row.category,
+        remark: row.remark,
+        prediction: triage.topic,
+        confidence: triage.confidence,
+        triageLabel: triage.label,
+        triageRationale: triage.rationale,
+        triageSignals: triage.signals,
+        triageEngine: triage.engine,
+        evidence: row.evidence_count,
+        reviewerNote: row.reviewer_note,
+        decidedAt: row.decided_at,
+        version: Number(row.version)
+      };
+    });
 
     return NextResponse.json(
       { ok: true, cases },
@@ -113,6 +130,16 @@ export async function PATCH(request: Request) {
     );
   }
 
+  if (reviewerNote.length > FIELD_LIMITS.reviewerNote) {
+    return NextResponse.json(
+      {
+        ok: false,
+        error: `Reviewer note must be ${FIELD_LIMITS.reviewerNote} characters or fewer.`
+      },
+      { status: 400 }
+    );
+  }
+
   try {
     const existing = await db.query<{ version: number }>(
       "SELECT version FROM cases WHERE display_reference = $1 LIMIT 1",
@@ -124,7 +151,7 @@ export async function PATCH(request: Request) {
     }
 
     const versionToCheck = expectedVersion ?? existing.rows[0].version;
-    const nextState: CaseState = category === "UNKNOWN" ? "REVIEW" : "RESOLVED";
+    const nextState: CaseState = category === "UNKNOWN" ? "IN_REVIEW" : "RESOLVED";
 
     const updateRes = await db.query<{
       display_reference: string;

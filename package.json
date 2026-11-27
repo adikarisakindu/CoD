@@ -9,7 +9,10 @@
     "lint": "next lint",
     "typecheck": "tsc --noEmit",
     "test": "node --test tests/*.test.ts",
-    "db:seed": "node --env-file=.env.local db/seed.ts"
+    "test:integration": "node --env-file=.env.local --test tests/api.integration.test.ts",
+    "test:browser": "npm run db:cleanup-test && node tests/browser/sidebar.e2e.mjs",
+    "db:seed": "node --env-file=.env.local db/seed.ts",
+    "db:cleanup-test": "node --env-file=.env.local db/cleanup-test-data.ts"
   },
   "dependencies": {
     "lucide-react": "0.468.0",

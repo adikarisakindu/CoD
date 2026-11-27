@@ -15,6 +15,14 @@ npm run build
 npm run start -- -p 3000
 ```
 
+The shell and interactive controls have a browser regression suite that drives a headless Chrome through real pointer and keyboard events. With the production server running on port 3000 and demo mode enabled:
+
+```powershell
+npm run test:browser
+```
+
+It covers the desktop rail (232px/64px), the mobile drawer, tooltips, keyboard focus, role switching and every visible control at 1440, 1024 and 390 pixels in both themes. Screenshots and a JSON report are written to `tests/browser/artifacts/` (ignored by git).
+
 Before starting the app, set the local-only `DATABASE_URL` in `.env.local` using the dedicated `cod_master_app` PostgreSQL user. Never commit that file or place its password in `.env.example`.
 
 Open:
